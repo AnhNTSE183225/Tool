@@ -1,0 +1,11 @@
+server:
+  host: "127.0.0.1"
+  port: 8001
+
+database:
+  path: "data/tools.db"
+  max_connections: 8
+
+logging:
+  level: "info"
+  format: "pretty"

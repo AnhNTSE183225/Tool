@@ -4,3 +4,13 @@
 .harness/
 AGENTS.md
 RESULTS.md
+CHECKLIST.md
+.pids
+.logs/
+.env
+config/local.yaml
+backend/target/
+backend/data/
+frontend/node_modules/
+frontend/dist/
+
