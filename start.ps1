@@ -73,6 +73,10 @@ $frontendOutLog = Join-Path $logsDir "frontend.out.log"
 $frontendErrLog = Join-Path $logsDir "frontend.err.log"
 $shipperOutLog  = Join-Path $logsDir "shipper.out.log"
 $shipperErrLog  = Join-Path $logsDir "shipper.err.log"
+$vlInNull       = Join-Path $logsDir ".vl.stdin"
+$shipInNull     = Join-Path $logsDir ".ship.stdin"
+$backInNull     = Join-Path $logsDir ".back.stdin"
+$frontInNull    = Join-Path $logsDir ".front.stdin"
 $stopSentinel   = Join-Path $logsDir ".stop-shipper"
 $flushDoneFile  = Join-Path $logsDir ".shipper-flushed"
 $shipperCfgPath = Join-Path $logsDir "shipper.config.json"
@@ -80,7 +84,7 @@ $shipperCfgPath = Join-Path $logsDir "shipper.config.json"
 foreach ($stale in @($stopSentinel, $flushDoneFile)) {
     if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
 }
-foreach ($logFile in @($backendOutLog, $backendErrLog, $frontendOutLog, $frontendErrLog, $shipperOutLog, $shipperErrLog)) {
+foreach ($logFile in @($backendOutLog, $backendErrLog, $frontendOutLog, $frontendErrLog, $shipperOutLog, $shipperErrLog, $vlInNull, $shipInNull, $backInNull, $frontInNull)) {
     [System.IO.File]::WriteAllText($logFile, "", $utf8NoBom)
 }
 
@@ -114,6 +118,7 @@ if (-not $SkipLogger) {
                 -FilePath $vlExe `
                 -ArgumentList @("-storageDataPath=`"$vlDataDir`"", "-retentionPeriod=30d", "-httpListenAddr=127.0.0.1:$LoggerPort", "-loggerFormat=json") `
                 -WorkingDirectory $root `
+                -RedirectStandardInput $vlInNull `
                 -RedirectStandardOutput $vlOutLog `
                 -RedirectStandardError $vlErrLog `
                 -WindowStyle Hidden `
@@ -144,8 +149,9 @@ if (-not $SkipLogger) {
 
             $shipProc = Start-Process `
                 -FilePath "powershell.exe" `
-                -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$shipperScript`"", "-ConfigPath", "`"$shipperCfgPath`"", "-IngestUrl", "`"http://127.0.0.1:$LoggerPort/insert/jsonline?_stream_fields=app,service,host&_msg_field=message&_time_field=timestamp`"") `
+                -ArgumentList @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$shipperScript`"", "-ConfigPath", "`"$shipperCfgPath`"", "-IngestUrl", "`"http://127.0.0.1:$LoggerPort/insert/jsonline?_stream_fields=app,service,host&_msg_field=message&_time_field=timestamp`"") `
                 -WorkingDirectory $root `
+                -RedirectStandardInput $shipInNull `
                 -RedirectStandardOutput $shipperOutLog `
                 -RedirectStandardError $shipperErrLog `
                 -WindowStyle Hidden `
@@ -165,16 +171,19 @@ Write-Host "Starting Tools Suite (Backend: $BackendPort, Frontend: $FrontendPort
 $backProc = Start-Process `
     -FilePath $backendExe `
     -WorkingDirectory $backendDir `
+    -RedirectStandardInput $backInNull `
     -RedirectStandardOutput $backendOutLog `
     -RedirectStandardError $backendErrLog `
     -WindowStyle Hidden `
     -PassThru
 
-$pnpmExe = (Get-Command pnpm.cmd -CommandType Application | Select-Object -First 1).Source
+$nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$viteBin = Join-Path $frontendDir "node_modules\vite\bin\vite.js"
 $frontProc = Start-Process `
-    -FilePath $pnpmExe `
-    -ArgumentList "run preview -- --port $FrontendPort --host" `
+    -FilePath $nodeExe `
+    -ArgumentList @("`"$viteBin`"", "preview", "--port", "$FrontendPort", "--host") `
     -WorkingDirectory $frontendDir `
+    -RedirectStandardInput $frontInNull `
     -RedirectStandardOutput $frontendOutLog `
     -RedirectStandardError $frontendErrLog `
     -WindowStyle Hidden `
@@ -200,8 +209,8 @@ $ready = $false
 for ($i = 0; $i -lt 80; $i++) {
     Start-Sleep -Milliseconds 100
     try {
-        $b = Invoke-WebRequest -Uri "http://127.0.0.1:$BackendPort/api/status" -UseBasicParsing -TimeoutSec 1 -ErrorAction SilentlyContinue
-        $f = Invoke-WebRequest -Uri "http://127.0.0.1:$FrontendPort" -UseBasicParsing -TimeoutSec 1 -ErrorAction SilentlyContinue
+        $b = Invoke-WebRequest -Uri "http://127.0.0.1:$BackendPort/api/status" -UseBasicParsing -DisableKeepAlive -TimeoutSec 1 -ErrorAction SilentlyContinue
+        $f = Invoke-WebRequest -Uri "http://127.0.0.1:$FrontendPort" -UseBasicParsing -DisableKeepAlive -TimeoutSec 1 -ErrorAction SilentlyContinue
         if ($b.StatusCode -eq 200 -and $f.StatusCode -eq 200) {
             $ready = $true
             break

@@ -1,6 +1,8 @@
-import { createSignal, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import { apiGet, apiPost } from "../api/client";
+import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
+import { resolveEntityStatus } from "../types/fsm";
 import { Eye, FolderOpen, Play, Wand2 } from "lucide-solid";
 
 export function OverlayRemover() {
@@ -10,15 +12,12 @@ export function OverlayRemover() {
   const [roi, setRoi] = createSignal<[number, number, number, number]>([100, 100, 240, 120]);
   const [previewOrig, setPreviewOrig] = createSignal<string | null>(null);
   const [previewClean, setPreviewClean] = createSignal<string | null>(null);
-  const [jobId, setJobId] = createSignal<string | null>(null);
-  const [progress, setProgress] = createSignal(0);
 
-  let pollTimer: number | undefined;
-  onMount(() => {
-    onCleanup(() => {
-      if (pollTimer) window.clearInterval(pollTimer);
-    });
-  });
+  const jobFsm = createEntityFsm<{ jobId: string | null; progress: number }>(
+    "overlay-remover:job",
+    { jobId: null, progress: 0 },
+    "idle"
+  );
 
   const pickVideo = async () => {
     try {
@@ -43,14 +42,11 @@ export function OverlayRemover() {
   const renderPreview = async () => {
     if (!videoPath()) return;
     try {
-      const res = await apiPost<{ original: string; cleaned: string }>(
-        "/api/overlay-remover/preview-frame",
-        {
-          path: videoPath(),
-          timestamp_ms: timestampMs(),
-          roi: roi(),
-        }
-      );
+      const res = await apiPost<{ original: string; cleaned: string }>("/api/overlay-remover/preview-frame", {
+        path: videoPath(),
+        timestamp_ms: timestampMs(),
+        roi: roi(),
+      });
       setPreviewOrig(res.original);
       setPreviewClean(res.cleaned);
     } catch (e: any) {
@@ -65,21 +61,22 @@ export function OverlayRemover() {
         path: videoPath(),
         roi: roi(),
       });
-      setJobId(res.job_id);
-      setProgress(0);
-      pollTimer = window.setInterval(async () => {
-        if (document.hidden || !jobId()) return;
+      jobFsm.transitionTo("active", "Overlay removal started", { jobId: res.job_id, progress: 0 });
+      jobFsm.setIntervalTracked(async () => {
+        const jid = jobFsm.data().jobId;
+        if (document.hidden || !jid) return;
         const st = await apiGet<{ status: string; progress: number; output_path?: string }>(
-          `/api/overlay-remover/job-status/${jobId()}`
+          `/api/overlay-remover/job-status/${jid}`
         );
-        setProgress(st.progress);
-        if (st.status !== "active") {
-          window.clearInterval(pollTimer);
-          setJobId(null);
+        const next = resolveEntityStatus(st);
+        jobFsm.setData({ jobId: next === "active" ? jid : null, progress: st.progress });
+        if (next !== "active") {
+          jobFsm.transitionTo(next, "Overlay job finished", { jobId: null, progress: 100 });
           toast.success(`Saved cleaned video: ${st.output_path || ""}`);
         }
       }, 800);
     } catch (e: any) {
+      jobFsm.transitionTo("error", e.message, undefined, e.message);
       toast.error(e.message);
     }
   };
@@ -113,7 +110,7 @@ export function OverlayRemover() {
           </button>
           <button
             onClick={startProcess}
-            disabled={!videoPath() || !!jobId()}
+            disabled={!videoPath() || jobFsm.status() === "active"}
             class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
           >
             <Play class="w-3.5 h-3.5" />
@@ -159,14 +156,14 @@ export function OverlayRemover() {
         </div>
       </Show>
 
-      <Show when={jobId()}>
+      <Show when={jobFsm.status() === "active"}>
         <div class="rounded-xl border border-rose-500/30 bg-rose-950/20 p-3 space-y-1.5">
           <div class="flex justify-between text-xs text-rose-200">
             <span>Processing video...</span>
-            <span class="font-mono">{progress().toFixed(0)}%</span>
+            <span class="font-mono">{jobFsm.data().progress.toFixed(0)}%</span>
           </div>
           <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-            <div class="h-full bg-rose-500 transition-all" style={{ width: `${progress()}%` }} />
+            <div class="h-full bg-rose-500 transition-all" style={{ width: `${jobFsm.data().progress}%` }} />
           </div>
         </div>
       </Show>

@@ -130,54 +130,103 @@ async fn fetch_pixiv_json(state: &AppState, url: &str) -> Result<serde_json::Val
     resp.json::<serde_json::Value>().await.map_err(|e| e.to_string())
 }
 
+fn build_pixiv_display_title(body: &serde_json::Value, target_id: &str) -> (String, String) {
+    let raw_title = body["title"].as_str().unwrap_or("").trim();
+    let series_nav = &body["seriesNavData"];
+    let series_title = series_nav["title"].as_str().unwrap_or("").trim();
+    let series_order = series_nav["order"].as_u64();
+
+    let display = if !series_title.is_empty() {
+        let ord = series_order.map(|o| format!(" #{o:02}")).unwrap_or_default();
+        if raw_title.is_empty() || raw_title.eq_ignore_ascii_case(series_title) {
+            format!("{series_title}{ord}")
+        } else {
+            format!("{series_title}{ord} - {raw_title}")
+        }
+    } else if !raw_title.is_empty() {
+        raw_title.to_string()
+    } else {
+        format!("Artwork #{target_id}")
+    };
+
+    let folder = sanitize_filename(&display);
+    (display, folder)
+}
+
 pub async fn inspect_pixiv_unified(state: &AppState, url: &str) -> Result<Vec<serde_json::Value>, String> {
     let (target_type, target_id) =
         parse_pixiv_target(url).ok_or_else(|| "Invalid Pixiv URL or ID".to_string())?;
-    if target_type != "illust" {
-        return Err("Series inspection is supported via /api/pixiv/inspect".to_string());
+
+    let mut illust_ids = Vec::new();
+    if target_type == "series" {
+        let s_data = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/series/{target_id}?p=1")).await?;
+        if s_data["error"].as_bool().unwrap_or(false) {
+            return Err(s_data["message"].as_str().unwrap_or("Series not found").to_string());
+        }
+        if let Some(arr) = s_data["body"]["page"]["series"].as_array() {
+            for entry in arr {
+                if let Some(wid) = entry["workId"].as_str().or_else(|| entry["workId"].as_u64().map(|_| "")) {
+                    if !wid.is_empty() {
+                        illust_ids.push(wid.to_string());
+                    } else if let Some(n) = entry["workId"].as_u64() {
+                        illust_ids.push(n.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        illust_ids.push(target_id);
     }
 
-    let info = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{target_id}")).await?;
-    if info["error"].as_bool().unwrap_or(false) {
-        return Err(info["message"].as_str().unwrap_or("Artwork not found").to_string());
-    }
-    let body = &info["body"];
-    let title = body["title"].as_str().unwrap_or("Pixiv Artwork");
-    let author = body["userName"].as_str().unwrap_or("Unknown");
-    let author_id = body["userId"].as_str().unwrap_or("");
-
-    let pages = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{target_id}/pages")).await?;
-    let page_list = pages["body"].as_array().cloned().unwrap_or_default();
-    let total_pages = page_list.len();
     let mut items = Vec::new();
-
-    for (idx, p) in page_list.iter().enumerate() {
-        let orig = p["urls"]["original"].as_str().unwrap_or("");
-        let thumb = p["urls"]["small"]
-            .as_str()
-            .or_else(|| p["urls"]["regular"].as_str())
-            .unwrap_or(orig);
-        if orig.is_empty() {
+    for wid in illust_ids {
+        let info = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{wid}")).await?;
+        if info["error"].as_bool().unwrap_or(false) {
             continue;
         }
-        let ext = orig.rsplit('.').next().unwrap_or("jpg");
-        let enc_thumb = urlencoding::encode(thumb);
-        items.push(serde_json::json!({
-            "id": format!("pixiv_{target_id}_p{idx}"),
-            "platform": "pixiv",
-            "post_id": target_id,
-            "author_name": author,
-            "author_handle": if author_id.is_empty() { author.to_string() } else { format!("{author} ({author_id})") },
-            "title": title,
-            "type": "photo",
-            "url": orig,
-            "preview_url": format!("/api/pixiv/proxy?url={enc_thumb}"),
-            "filename": format!("{target_id}_p{idx}.{ext}"),
-            "total_media_in_post": total_pages,
-            "variants": [],
-        }));
+        let body = &info["body"];
+        let (title, pixiv_folder) = build_pixiv_display_title(body, &wid);
+        let author = body["userName"]
+            .as_str()
+            .or_else(|| body["userAccount"].as_str())
+            .unwrap_or("Unknown");
+
+        let pages = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{wid}/pages")).await?;
+        let page_list = pages["body"].as_array().cloned().unwrap_or_default();
+        let total_pages = page_list.len().max(1);
+
+        for (idx, p) in page_list.iter().enumerate() {
+            let orig = p["urls"]["original"].as_str().unwrap_or("");
+            let thumb = p["urls"]["small"]
+                .as_str()
+                .or_else(|| p["urls"]["regular"].as_str())
+                .unwrap_or(orig);
+            if orig.is_empty() {
+                continue;
+            }
+            let ext = orig.rsplit('.').next().unwrap_or("jpg");
+            let enc_thumb = urlencoding::encode(thumb);
+            items.push(serde_json::json!({
+                "id": format!("pixiv_{wid}_{idx}"),
+                "platform": "pixiv",
+                "post_id": wid,
+                "author_name": author,
+                "author_handle": author,
+                "title": title,
+                "post_folder_name": pixiv_folder,
+                "type": "photo",
+                "url": orig,
+                "preview_url": format!("/api/pixiv/proxy?url={enc_thumb}"),
+                "filename": format!("{wid}_p{idx:02}.{ext}"),
+                "total_media_in_post": total_pages,
+                "variants": [],
+            }));
+        }
     }
 
+    if items.is_empty() {
+        return Err("No artworks found for Pixiv URL".to_string());
+    }
     Ok(items)
 }
 
@@ -282,10 +331,15 @@ async fn download_pixiv(
             job_id: job_id.clone(),
             status: FsmStatus::Idle,
             progress: 0.0,
+            current: 0,
             total,
+            success_count: 0,
+            failed_count: 0,
             completed: 0,
             current_file: String::new(),
             message: "Starting Pixiv download...".to_string(),
+            saved_path: base_dir.to_string_lossy().to_string(),
+            label: format!("Pixiv ({total} files)"),
             error: None,
             saved_files: Vec::new(),
             cancel_flag: cancel.clone(),

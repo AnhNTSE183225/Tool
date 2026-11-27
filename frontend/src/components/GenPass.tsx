@@ -1,6 +1,8 @@
 import { createSignal, Show } from "solid-js";
 import { apiPost } from "../api/client";
+import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
+import { CustomSwitch } from "./ui/CustomSwitch";
 import { Check, Copy, KeyRound, RefreshCw } from "lucide-solid";
 
 export function GenPass() {
@@ -15,11 +17,12 @@ export function GenPass() {
   const [excludeRepeated, setExcludeRepeated] = createSignal(true);
   const [startWithLetter, setStartWithLetter] = createSignal(true);
   const [password, setPassword] = createSignal("");
-  const [copied, setCopied] = createSignal(false);
-  const [loading, setLoading] = createSignal(false);
+
+  const genFsm = createEntityFsm<null>("genpass:generate", null, "idle");
+  const copyFsm = createEntityFsm<null>("genpass:copy", null, "idle");
 
   const generate = async () => {
-    setLoading(true);
+    genFsm.transitionTo("loading", "Generating password");
     try {
       const res = await apiPost<{ success: boolean; password?: string; error?: string }>(
         "/api/genpass/generate",
@@ -38,23 +41,25 @@ export function GenPass() {
       );
       if (res.success && res.password) {
         setPassword(res.password);
-        setCopied(false);
+        copyFsm.transitionTo("idle", "New password generated");
+        genFsm.transitionTo("idle", "Password generated");
       } else {
-        toast.error(res.error || "Failed to generate password");
+        const msg = res.error || "Failed to generate password";
+        genFsm.transitionTo("error", msg, null, msg);
+        toast.error(msg);
       }
     } catch (e: any) {
+      genFsm.transitionTo("error", e.message, null, e.message);
       toast.error(e.message);
-    } finally {
-      setLoading(false);
     }
   };
 
   const copyPwd = async () => {
     if (!password()) return;
     await navigator.clipboard.writeText(password());
-    setCopied(true);
+    copyFsm.transitionTo("active", "Copied to clipboard");
     toast.success("Password copied to clipboard");
-    window.setTimeout(() => setCopied(false), 2000);
+    window.setTimeout(() => copyFsm.transitionTo("idle", "Copy indicator reset"), 2000);
   };
 
   return (
@@ -83,17 +88,17 @@ export function GenPass() {
             disabled={!password()}
             class="px-3 py-2.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
           >
-            <Show when={copied()} fallback={<Copy class="w-4 h-4" />}>
+            <Show when={copyFsm.status() === "active"} fallback={<Copy class="w-4 h-4" />}>
               <Check class="w-4 h-4 text-emerald-400" />
             </Show>
-            <span>{copied() ? "Copied" : "Copy"}</span>
+            <span>{copyFsm.status() === "active" ? "Copied" : "Copy"}</span>
           </button>
           <button
             onClick={generate}
-            disabled={loading()}
+            disabled={genFsm.status() === "loading"}
             class="px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
           >
-            <RefreshCw class={`w-4 h-4 ${loading() ? "animate-spin" : ""}`} />
+            <RefreshCw class={`w-4 h-4 ${genFsm.status() === "loading" ? "animate-spin" : ""}`} />
             <span>Generate</span>
           </button>
         </div>
@@ -114,38 +119,14 @@ export function GenPass() {
         </div>
 
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs text-slate-300">
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={allowLower()} onChange={(e) => setAllowLower(e.currentTarget.checked)} />
-            Lowercase (a-z)
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={allowUpper()} onChange={(e) => setAllowUpper(e.currentTarget.checked)} />
-            Uppercase (A-Z)
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={allowNumbers()} onChange={(e) => setAllowNumbers(e.currentTarget.checked)} />
-            Numbers (0-9)
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={allowSymbols()} onChange={(e) => setAllowSymbols(e.currentTarget.checked)} />
-            Symbols
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={excludeSimilar()} onChange={(e) => setExcludeSimilar(e.currentTarget.checked)} />
-            No Similar (oO0ilI1)
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={excludeSequential()} onChange={(e) => setExcludeSequential(e.currentTarget.checked)} />
-            No Sequential
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={excludeRepeated()} onChange={(e) => setExcludeRepeated(e.currentTarget.checked)} />
-            No Repeated
-          </label>
-          <label class="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={startWithLetter()} onChange={(e) => setStartWithLetter(e.currentTarget.checked)} />
-            Start w/ Letter
-          </label>
+          <CustomSwitch checked={allowLower()} onChange={setAllowLower} label="Lowercase (a-z)" />
+          <CustomSwitch checked={allowUpper()} onChange={setAllowUpper} label="Uppercase (A-Z)" />
+          <CustomSwitch checked={allowNumbers()} onChange={setAllowNumbers} label="Numbers (0-9)" />
+          <CustomSwitch checked={allowSymbols()} onChange={setAllowSymbols} label="Symbols" />
+          <CustomSwitch checked={excludeSimilar()} onChange={setExcludeSimilar} label="No Similar (oO0ilI1)" />
+          <CustomSwitch checked={excludeSequential()} onChange={setExcludeSequential} label="No Sequential" />
+          <CustomSwitch checked={excludeRepeated()} onChange={setExcludeRepeated} label="No Repeated" />
+          <CustomSwitch checked={startWithLetter()} onChange={setStartWithLetter} label="Start w/ Letter" />
         </div>
 
         <Show when={allowSymbols()}>

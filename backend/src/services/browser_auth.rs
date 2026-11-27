@@ -104,16 +104,23 @@ pub fn launch_browser_login(state: AppState, platform: String) -> Result<String,
     Ok(format!("{browser_name} launched for {}.", p.to_uppercase()))
 }
 
+fn resolve_abs_profile_dir(platform: &str) -> PathBuf {
+    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let raw = base.join("data").join("browser_profiles").join(platform);
+    let _ = std::fs::create_dir_all(&raw);
+    let canon = raw.canonicalize().unwrap_or(raw);
+    let clean = canon.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    PathBuf::from(clean)
+}
+
 async fn run_passive_cdp_capture(
     state: AppState,
     platform: String,
     exe_path: String,
     start_url: String,
 ) {
-    let profile_dir = PathBuf::from("data").join("browser_profiles").join(&platform);
-    let _ = std::fs::create_dir_all(&profile_dir);
+    let profile_dir = resolve_abs_profile_dir(&platform);
 
-    // Pick an ephemeral free localhost port for CDP
     let cdp_port = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener.local_addr().map(|a| a.port()).unwrap_or(9222),
         Err(_) => 9222,
@@ -122,7 +129,9 @@ async fn run_passive_cdp_capture(
     let mut child = match std::process::Command::new(&exe_path)
         .args([
             &format!("--remote-debugging-port={cdp_port}"),
+            "--remote-allow-origins=*",
             &format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+            "--new-window",
             "--no-first-run",
             "--no-default-browser-check",
             &start_url,
@@ -136,9 +145,9 @@ async fn run_passive_cdp_capture(
         }
     };
 
-    // Wait up to 10s for CDP HTTP endpoint to come up
+    // Wait up to 12s for CDP HTTP endpoint to come up
     let mut ws_url = None;
-    for _ in 0..40 {
+    for _ in 0..48 {
         if is_cancel_requested(&state, &platform) {
             let _ = child.kill();
             update_session_cancelled(&state, &platform);
@@ -147,6 +156,7 @@ async fn run_passive_cdp_capture(
         if let Ok(resp) = state
             .http
             .get(format!("http://127.0.0.1:{cdp_port}/json/version"))
+            .timeout(std::time::Duration::from_secs(1))
             .send()
             .await
         {
@@ -187,7 +197,6 @@ async fn run_passive_cdp_capture(
             return;
         }
 
-        // Check if user closed the browser manually
         if let Ok(Some(_)) = child.try_wait() {
             break;
         }
@@ -197,24 +206,36 @@ async fn run_passive_cdp_capture(
             "method": "Storage.getCookies",
             "params": {}
         });
+        let current_id = msg_id;
         msg_id += 1;
 
         if ws.send(Message::Text(cmd.to_string().into())).await.is_err() {
             break;
         }
 
-        if let Some(Ok(Message::Text(txt))) = ws.next().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                if let Some(arr) = val
-                    .get("result")
-                    .and_then(|r| r.get("cookies"))
-                    .and_then(|c| serde_json::from_value::<Vec<CdpCookie>>(c.clone()).ok())
-                {
-                    if let Some(found) = extract_platform_cookie(&platform, &arr) {
-                        captured_cookie = Some(found);
-                        break;
+        // Read until we get the matching response id (skipping any async CDP events)
+        let mut cookies_opt = None;
+        for _ in 0..5 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if val.get("id").and_then(|v| v.as_u64()) == Some(current_id) {
+                            cookies_opt = val
+                                .get("result")
+                                .and_then(|r| r.get("cookies"))
+                                .and_then(|c| serde_json::from_value::<Vec<CdpCookie>>(c.clone()).ok());
+                            break;
+                        }
                     }
                 }
+                _ => break,
+            }
+        }
+
+        if let Some(arr) = cookies_opt {
+            if let Some(found) = extract_platform_cookie(&state, &platform, &arr).await {
+                captured_cookie = Some(found);
+                break;
             }
         }
 
@@ -246,7 +267,11 @@ async fn run_passive_cdp_capture(
     }
 }
 
-fn extract_platform_cookie(platform: &str, cookies: &[CdpCookie]) -> Option<String> {
+async fn extract_platform_cookie(
+    state: &AppState,
+    platform: &str,
+    cookies: &[CdpCookie],
+) -> Option<String> {
     let mut map: HashMap<&str, &str> = HashMap::new();
     for c in cookies {
         let domain_match = match platform {
@@ -279,17 +304,31 @@ fn extract_platform_cookie(platform: &str, cookies: &[CdpCookie]) -> Option<Stri
         }
         "inkbunny" => {
             let phpsessid = map.get("PHPSESSID")?;
-            // Require at least one additional inkbunny session cookie (e.g., ib_uid or similar) or PHPSESSID length > 10
-            if phpsessid.len() > 8 && map.len() >= 2 {
-                let joined = map
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                Some(joined)
-            } else {
-                None
+            if phpsessid.len() < 8 {
+                return None;
             }
+            let joined = map
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            // Verify the PHPSESSID is actually logged in (not just an anonymous session cookie)
+            if let Ok(resp) = state
+                .http
+                .get("https://inkbunny.net/account.php")
+                .header("Cookie", &joined)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if let Ok(txt) = resp.text().await {
+                    let lower = txt.to_lowercase();
+                    if lower.contains("logout") || lower.contains("my account") {
+                        return Some(joined);
+                    }
+                }
+            }
+            None
         }
         "furaffinity" => {
             let a = map.get("a")?;

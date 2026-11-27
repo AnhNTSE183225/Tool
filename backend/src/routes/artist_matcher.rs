@@ -1,5 +1,12 @@
 use crate::error::{AppError, AppResult};
 use crate::repositories::{ArtistAlias, ArtistCategory, ArtistsRepo, SettingsRepo};
+use crate::services::artist_matcher_service::{
+    build_ignore_set, collect_folder_media_items, count_folder_contents, ensure_allowed_path,
+    execute_moves_batch, find_folder_media, get_or_create_video_thumbnail, is_valid_video,
+    match_folder_in_index, normalize_name, scan_category_index, MovePlanInput,
+    TargetFolderIndexEntry, DEFAULT_IGNORE_FOLDERS,
+};
+use crate::services::pick_folder_native;
 use crate::state::AppState;
 use axum::{
     body::Body,
@@ -9,30 +16,20 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use regex::Regex;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
-use walkdir::WalkDir;
-
-const DEFAULT_IGNORE_FOLDERS: &[&str] = &[
-    "optimized",
-    "processing",
-    "thumbnails",
-    ".thumbnails",
-    "temp",
-    "tmp",
-];
-
-const VALID_IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"];
-const VALID_VIDEO_EXTS: &[&str] = &["mp4", "webm", "mov", "mkv", "avi", "m4v"];
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateConfigRequest {
     pub processing_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowseFolderRequest {
+    pub initial_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +81,7 @@ pub struct FolderQuery {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/artists/config", get(get_matcher_config).post(update_matcher_config))
+        .route("/api/artists/browse-folder", post(browse_folder))
         .route("/api/artists/category", post(upsert_category))
         .route("/api/artists/category/{category_id}", delete(remove_category))
         .route("/api/artists/alias", post(upsert_alias))
@@ -96,165 +94,20 @@ pub fn router() -> Router<AppState> {
         .route("/api/artists/process", post(execute_moves))
 }
 
-fn normalize_name(name: &str) -> String {
-    let mut s = name.trim();
-    if let Some(rest) = s.strip_prefix('@') {
-        s = rest;
-    }
-    s.trim_end_matches('_').to_lowercase()
-}
-
-#[derive(Clone)]
-struct TargetFolderIndexEntry {
-    actual_name: String,
-    base_name: String,
-    aliases: Vec<String>,
-    search_keys: HashSet<String>,
-}
-
-fn scan_category_index(target_dir_path: &str, ignore: &HashSet<String>) -> Vec<TargetFolderIndexEntry> {
-    let target_path = StdPath::new(target_dir_path);
-    if !target_path.is_dir() {
-        return Vec::new();
-    }
-    let re_parens = Regex::new(r"\((.*?)\)").unwrap();
-    let mut out = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir(target_path) {
-        for entry in entries.flatten() {
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || ignore.contains(&name.to_lowercase()) {
-                continue;
-            }
-            let base_name = re_parens.replace_all(&name, "").trim().to_string();
-            let aliases: Vec<String> = re_parens
-                .captures_iter(&name)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            let mut search_keys = HashSet::new();
-            if !base_name.is_empty() {
-                search_keys.insert(normalize_name(&base_name));
-            }
-            for a in &aliases {
-                search_keys.insert(normalize_name(a));
-            }
-
-            out.push(TargetFolderIndexEntry {
-                actual_name: name,
-                base_name,
-                aliases,
-                search_keys,
-            });
-        }
-    }
-    out
-}
-
-fn match_folder_in_index(
-    folder_name: &str,
-    index: &[TargetFolderIndexEntry],
-    custom_aliases: &HashMap<String, String>,
-) -> Option<(String, String)> {
-    let norm = normalize_name(folder_name);
-
-    if let Some(target) = custom_aliases.get(&norm) {
-        let target_low = target.to_lowercase();
-        for info in index {
-            if info.actual_name.to_lowercase() == target_low
-                || info.search_keys.iter().any(|k| k == &target_low)
-            {
-                return Some((info.actual_name.clone(), "Custom Alias Rule".to_string()));
-            }
-        }
-    }
-
-    for info in index {
-        if normalize_name(&info.base_name) == norm {
-            let reason = if info.actual_name == folder_name {
-                "Exact Match"
-            } else if info.base_name.eq_ignore_ascii_case(folder_name) {
-                "Base Name Match"
-            } else {
-                "Normalized Base Match"
-            };
-            return Some((info.actual_name.clone(), reason.to_string()));
-        }
-    }
-
-    for info in index {
-        for alias in &info.aliases {
-            if normalize_name(alias) == norm {
-                return Some((
-                    info.actual_name.clone(),
-                    format!("Alias in Parentheses '({alias})'"),
-                ));
-            }
-        }
-    }
-
-    for info in index {
-        if info.search_keys.contains(&norm) {
-            return Some((info.actual_name.clone(), "Search Key Match".to_string()));
-        }
-    }
-
-    None
-}
-
-fn is_valid_image(p: &StdPath) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| VALID_IMAGE_EXTS.contains(&e.to_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn is_valid_video(p: &StdPath) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| VALID_VIDEO_EXTS.contains(&e.to_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn find_folder_media(folder_path: &StdPath) -> (Option<PathBuf>, bool, usize) {
-    let mut first_image: Option<PathBuf> = None;
-    let mut first_video: Option<PathBuf> = None;
-    let mut count = 0usize;
-
-    for entry in WalkDir::new(folder_path)
-        .max_depth(4)
-        .sort_by_file_name()
-        .into_iter()
-        .flatten()
-    {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        if is_valid_image(p) {
-            count += 1;
-            if first_image.is_none() {
-                first_image = Some(p.to_path_buf());
-            }
-        } else if is_valid_video(p) {
-            count += 1;
-            if first_video.is_none() {
-                first_video = Some(p.to_path_buf());
-            }
-        }
-    }
-
-    if let Some(img) = first_image {
-        (Some(img), false, count)
-    } else if let Some(vid) = first_video {
-        (Some(vid), true, count)
-    } else {
-        (None, false, 0)
-    }
+fn enrich_categories(categories: &[ArtistCategory]) -> Vec<serde_json::Value> {
+    categories
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "path": c.path,
+                "sort_order": c.sort_order,
+                "color": c.color,
+                "exists": StdPath::new(&c.path).is_dir(),
+            })
+        })
+        .collect()
 }
 
 async fn get_matcher_config(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
@@ -262,25 +115,10 @@ async fn get_matcher_config(State(state): State<AppState>) -> AppResult<Json<ser
     let categories = ArtistsRepo::list_categories(&state.pool).await?;
     let aliases = ArtistsRepo::list_aliases(&state.pool).await?;
 
-    let cats_json: Vec<serde_json::Value> = categories
-        .into_iter()
-        .map(|c| {
-            let exists = StdPath::new(&c.path).is_dir();
-            serde_json::json!({
-                "id": c.id,
-                "name": c.name,
-                "path": c.path,
-                "sort_order": c.sort_order,
-                "color": c.color,
-                "exists": exists,
-            })
-        })
-        .collect();
-
     Ok(Json(serde_json::json!({
         "processing_dir": proc_dir.to_string_lossy().to_string(),
         "processing_dir_exists": proc_dir.is_dir(),
-        "categories": cats_json,
+        "categories": enrich_categories(&categories),
         "aliases": aliases,
         "ignore_folders": DEFAULT_IGNORE_FOLDERS,
     })))
@@ -298,6 +136,23 @@ async fn update_matcher_config(
         return Ok(Json(serde_json::json!({ "success": true, "processing_dir": s })));
     }
     Ok(Json(serde_json::json!({ "success": true })))
+}
+
+async fn browse_folder(
+    State(state): State<AppState>,
+    body: Option<Json<BrowseFolderRequest>>,
+) -> Json<serde_json::Value> {
+    let fallback = SettingsRepo::get_processing_dir(&state.pool).await;
+    let init = body
+        .and_then(|b| b.0.initial_dir)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string_lossy().to_string());
+
+    if let Some(picked) = pick_folder_native(&init).await {
+        Json(serde_json::json!({ "success": true, "path": picked }))
+    } else {
+        Json(serde_json::json!({ "success": false, "path": "" }))
+    }
 }
 
 async fn upsert_category(
@@ -386,17 +241,26 @@ async fn list_target_folders(
 
 async fn scan_processing_dir(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
     let proc_dir = SettingsRepo::get_processing_dir(&state.pool).await;
+    let proc_str = proc_dir.to_string_lossy().to_string();
+    if !proc_dir.is_dir() {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": format!("Processing directory does not exist: {proc_str}"),
+            "processing_dir": proc_str,
+            "processing_dir_exists": false,
+            "folders": [],
+            "total_folders": 0,
+            "total_files": 0,
+        })));
+    }
+
     let categories = ArtistsRepo::list_categories(&state.pool).await?;
     let aliases = ArtistsRepo::list_aliases(&state.pool).await?;
+    let ignore = build_ignore_set(&categories);
 
-    let ignore: HashSet<String> = DEFAULT_IGNORE_FOLDERS.iter().map(|s| s.to_string()).collect();
-
-    let mut alias_by_cat: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut global_aliases: HashMap<String, String> = HashMap::new();
     for a in aliases {
-        alias_by_cat
-            .entry(a.category_id.clone())
-            .or_default()
-            .insert(normalize_name(&a.source_name), a.target_folder);
+        global_aliases.insert(normalize_name(&a.source_name), a.target_folder);
     }
 
     let cat_indices: Vec<(ArtistCategory, Vec<TargetFolderIndexEntry>)> = categories
@@ -404,126 +268,115 @@ async fn scan_processing_dir(State(state): State<AppState>) -> AppResult<Json<se
         .map(|c| (c.clone(), scan_category_index(&c.path, &ignore)))
         .collect();
 
-    let mut items = Vec::new();
-    if proc_dir.is_dir() {
-        let mut dir_names: Vec<String> = std::fs::read_dir(&proc_dir)?
-            .flatten()
-            .filter(|e| e.path().is_dir())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| !n.starts_with('.') && !ignore.contains(&n.to_lowercase()))
-            .collect();
-        dir_names.sort_by_key(|a| a.to_lowercase());
+    let mut dir_names: Vec<String> = std::fs::read_dir(&proc_dir)?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.') && !ignore.contains(&n.to_lowercase()))
+        .collect();
+    dir_names.sort_by_key(|a| a.to_lowercase());
 
-        for name in dir_names {
-            let folder_path = proc_dir.join(&name);
-            let (thumb_path, is_video, file_count) = find_folder_media(&folder_path);
+    let default_cat = categories
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case("fake"))
+        .or_else(|| categories.first())
+        .map(|c| c.id.clone())
+        .unwrap_or_else(|| "fake".to_string());
 
-            let mut matched_cat: Option<String> = None;
-            let mut matched_target: Option<String> = None;
-            let mut match_reason: Option<String> = None;
+    let mut folders = Vec::new();
+    let mut total_files_all = 0usize;
 
-            for (cat, idx) in &cat_indices {
-                let empty = HashMap::new();
-                let cat_aliases = alias_by_cat.get(&cat.id).unwrap_or(&empty);
-                if let Some((target, reason)) = match_folder_in_index(&name, idx, cat_aliases) {
-                    matched_cat = Some(cat.id.clone());
-                    matched_target = Some(target);
-                    match_reason = Some(reason);
-                    break;
-                }
+    for name in dir_names {
+        let folder_path = proc_dir.join(&name);
+        let (file_count, dir_count) = count_folder_contents(&folder_path);
+        total_files_all += file_count;
+
+        let (media_path, is_video) = find_folder_media(&folder_path);
+        let encoded = media_path
+            .as_ref()
+            .map(|p| urlencoding::encode(&p.to_string_lossy()).to_string());
+
+        let mut all_matches = Vec::new();
+        for (cat, idx) in &cat_indices {
+            if let Some((target_folder, target_path, match_type)) =
+                match_folder_in_index(&name, idx, &global_aliases)
+            {
+                all_matches.push(serde_json::json!({
+                    "category_id": cat.id,
+                    "category_name": cat.name,
+                    "target_folder": target_folder,
+                    "target_path": target_path,
+                    "match_type": match_type,
+                }));
             }
-
-            let encoded = thumb_path
-                .as_ref()
-                .map(|p| urlencoding::encode(&p.to_string_lossy()).to_string());
-
-            items.push(serde_json::json!({
-                "source_folder": name,
-                "source_path": folder_path.to_string_lossy().to_string(),
-                "file_count": file_count,
-                "thumbnail_url": encoded.as_ref().map(|e| format!("/api/artists/thumbnail?path={e}")),
-                "is_video": is_video,
-                "stream_url": if is_video { encoded.as_ref().map(|e| format!("/api/artists/stream?path={e}")) } else { None },
-                "matched": matched_target.is_some(),
-                "category_id": matched_cat,
-                "target_folder": matched_target,
-                "match_reason": match_reason,
-            }));
         }
+
+        let is_matched = !all_matches.is_empty();
+        let suggested_category = all_matches
+            .first()
+            .and_then(|m| m["category_id"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| default_cat.clone());
+        let matched_target_folder = all_matches
+            .first()
+            .and_then(|m| m["target_folder"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| name.clone());
+        let match_type = all_matches
+            .first()
+            .and_then(|m| m["match_type"].as_str())
+            .unwrap_or("Unmatched (New Artist)")
+            .to_string();
+
+        folders.push(serde_json::json!({
+            "source_folder": name,
+            "source_path": folder_path.to_string_lossy().to_string(),
+            "thumbnail_url": encoded.as_ref().map(|e| format!("/api/artists/thumbnail?path={e}")),
+            "thumbnail_name": media_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            "is_video": is_video,
+            "media_path": media_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "stream_url": if is_video { encoded.as_ref().map(|e| format!("/api/artists/stream?path={e}")) } else { None },
+            "file_count": file_count,
+            "dir_count": dir_count,
+            "is_matched": is_matched,
+            "suggested_category": suggested_category,
+            "matched_target_folder": matched_target_folder,
+            "match_type": match_type,
+            "all_matches": all_matches,
+        }));
     }
+
+    tracing::info!(
+        processing_dir = %proc_str,
+        total_folders = folders.len(),
+        total_files = total_files_all,
+        "Artist sorter scan completed"
+    );
 
     Ok(Json(serde_json::json!({
-        "processing_dir": proc_dir.to_string_lossy().to_string(),
-        "items": items,
-        "total": items.len(),
+        "success": true,
+        "processing_dir": proc_str,
+        "processing_dir_exists": true,
+        "folders": folders,
+        "total_folders": folders.len(),
+        "total_files": total_files_all,
+        "categories": enrich_categories(&categories),
     })))
-}
-
-async fn ensure_allowed_path(state: &AppState, raw_path: &str) -> AppResult<PathBuf> {
-    let p = PathBuf::from(raw_path).canonicalize().map_err(|_| {
-        AppError::NotFound("File not found".to_string())
-    })?;
-    let proc_dir = SettingsRepo::get_processing_dir(&state.pool).await;
-    if let Ok(canon_proc) = proc_dir.canonicalize() {
-        if p.starts_with(&canon_proc) {
-            return Ok(p);
-        }
-    }
-    for cat in ArtistsRepo::list_categories(&state.pool).await? {
-        if let Ok(canon_cat) = PathBuf::from(&cat.path).canonicalize() {
-            if p.starts_with(&canon_cat) {
-                return Ok(p);
-            }
-        }
-    }
-    Err(AppError::BadRequest("Access denied outside configured directories".to_string()))
 }
 
 async fn get_thumbnail(
     State(state): State<AppState>,
     Query(q): Query<PathQuery>,
 ) -> AppResult<Response> {
-    let p = ensure_allowed_path(&state, &q.path).await?;
+    let p = ensure_allowed_path(&state, &q.path, true).await?;
     if !p.is_file() {
         return Err(AppError::NotFound("Thumbnail source not found".to_string()));
     }
-
     let serve_path = if is_valid_video(&p) {
-        let mut hasher = Sha256::new();
-        hasher.update(p.to_string_lossy().as_bytes());
-        let hash = hex::encode(hasher.finalize());
-        let cache_dir = PathBuf::from("data").join("thumbs");
-        let _ = std::fs::create_dir_all(&cache_dir);
-        let cache_file = cache_dir.join(format!("{hash}.jpg"));
-        if !cache_file.is_file() {
-            let status = tokio::process::Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-ss",
-                    "00:00:01",
-                    "-i",
-                    &p.to_string_lossy(),
-                    "-vframes",
-                    "1",
-                    "-vf",
-                    "scale=480:-2",
-                    "-q:v",
-                    "4",
-                    &cache_file.to_string_lossy(),
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
-            if status.map(|s| !s.success()).unwrap_or(true) || !cache_file.is_file() {
-                return Err(AppError::NotFound("Failed to extract video thumbnail".to_string()));
-            }
-        }
-        cache_file
+        get_or_create_video_thumbnail(&p).await?
     } else {
         p
     };
-
     let bytes = tokio::fs::read(&serve_path).await?;
     let mime = mime_guess::from_path(&serve_path)
         .first_or_octet_stream()
@@ -532,7 +385,7 @@ async fn get_thumbnail(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
         .body(Body::from(bytes))
         .unwrap())
 }
@@ -542,12 +395,10 @@ async fn stream_media(
     Query(q): Query<PathQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let p = ensure_allowed_path(&state, &q.path).await?;
+    let p = ensure_allowed_path(&state, &q.path, false).await?;
     let mut file = tokio::fs::File::open(&p).await?;
     let file_size = file.metadata().await?.len();
-    let mime = mime_guess::from_path(&p)
-        .first_or_octet_stream()
-        .to_string();
+    let mime = mime_guess::from_path(&p).first_or_octet_stream().to_string();
 
     if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some(spec) = range_hdr.strip_prefix("bytes=") {
@@ -561,26 +412,24 @@ async fn stream_media(
             if start <= end && start < file_size {
                 let len = end - start + 1;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
-                let stream = ReaderStream::new(file.take(len));
                 return Ok(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, mime)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::CONTENT_LENGTH, len.to_string())
                     .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
-                    .body(Body::from_stream(stream))
+                    .body(Body::from_stream(ReaderStream::new(file.take(len))))
                     .unwrap());
             }
         }
     }
 
-    let stream = ReaderStream::new(file);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, file_size.to_string())
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(ReaderStream::new(file)))
         .unwrap())
 }
 
@@ -600,84 +449,12 @@ async fn list_folder_images(
         return Err(AppError::BadRequest("Access denied".to_string()));
     }
 
-    let mut images = Vec::new();
-    for entry in WalkDir::new(&target)
-        .max_depth(4)
-        .sort_by_file_name()
-        .into_iter()
-        .flatten()
-    {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let is_img = is_valid_image(p);
-        let is_vid = is_valid_video(p);
-        if is_img || is_vid {
-            let full_str = p.to_string_lossy().to_string();
-            let enc = urlencoding::encode(&full_str);
-            let rel = p
-                .strip_prefix(&target)
-                .unwrap_or(p)
-                .to_string_lossy()
-                .to_string();
-            images.push(serde_json::json!({
-                "name": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                "relative_path": rel,
-                "url": format!("/api/artists/thumbnail?path={enc}"),
-                "is_video": is_vid,
-                "stream_url": if is_vid { Some(format!("/api/artists/stream?path={enc}")) } else { None },
-            }));
-            if images.len() >= 50 {
-                break;
-            }
-        }
-    }
-
+    let images = collect_folder_media_items(&target);
     Ok(Json(serde_json::json!({
         "folder": q.folder,
         "images": images,
         "total": images.len(),
     })))
-}
-
-fn move_recursive(src: &StdPath, dst: &StdPath, logs: &mut Vec<String>) {
-    if src.is_file() {
-        if dst.exists() {
-            logs.push(format!("[SKIP Collision] File already exists: {}", dst.file_name().unwrap_or_default().to_string_lossy()));
-        } else {
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::rename(src, dst) {
-                Ok(_) => logs.push(format!("[MOVED File] {} -> {}", src.file_name().unwrap_or_default().to_string_lossy(), dst.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy())),
-                Err(_) => {
-                    if std::fs::copy(src, dst).is_ok() {
-                        let _ = std::fs::remove_file(src);
-                        logs.push(format!("[MOVED File] {}", src.file_name().unwrap_or_default().to_string_lossy()));
-                    }
-                }
-            }
-        }
-    } else if src.is_dir() {
-        if !dst.exists() {
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::rename(src, dst).is_ok() {
-                logs.push(format!("[MOVED Folder] {} -> {}", src.file_name().unwrap_or_default().to_string_lossy(), dst.to_string_lossy()));
-                return;
-            }
-        }
-        let _ = std::fs::create_dir_all(dst);
-        if let Ok(entries) = std::fs::read_dir(src) {
-            for e in entries.flatten() {
-                let sub = e.file_name();
-                move_recursive(&src.join(&sub), &dst.join(&sub), logs);
-            }
-        }
-        let _ = std::fs::remove_dir(src);
-    }
 }
 
 async fn execute_moves(
@@ -691,63 +468,32 @@ async fn execute_moves(
         .map(|c| (c.id.to_lowercase(), c))
         .collect();
 
-    let mut logs = Vec::new();
-    let mut actions_performed = 0usize;
-    let mut skipped_count = 0usize;
+    let plans: Vec<MovePlanInput> = req
+        .moves
+        .into_iter()
+        .map(|m| MovePlanInput {
+            source_folder: m.source_folder,
+            category_id: m.category_id,
+            target_folder: m.target_folder,
+            action: m.action,
+        })
+        .collect();
 
-    for item in req.moves {
-        if item.action == "skip" {
-            skipped_count += 1;
-            logs.push(format!("[SKIP] Ignored folder '{}'", item.source_folder));
-            continue;
-        }
-        let Some(cat) = categories.get(&item.category_id.trim().to_lowercase()) else {
-            logs.push(format!("[ERROR] Category '{}' not found", item.category_id));
-            continue;
-        };
-        let src_folder = proc_dir.join(&item.source_folder);
-        if !src_folder.exists() {
-            logs.push(format!("[WARN] Source folder no longer exists: {}", item.source_folder));
-            continue;
-        }
-        let target_name = item
-            .target_folder
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&item.source_folder);
-        let dst_folder = PathBuf::from(&cat.path).join(target_name);
+    let (processed, skipped, logs) =
+        execute_moves_batch(&proc_dir, &categories, &plans, req.dry_run)?;
 
-        if req.dry_run {
-            actions_performed += 1;
-            logs.push(format!(
-                "[DRY RUN] Would move '{}' -> '{}' / '{}' ({})",
-                item.source_folder,
-                cat.name,
-                target_name,
-                dst_folder.to_string_lossy()
-            ));
-        } else {
-            std::fs::create_dir_all(&dst_folder)?;
-            if let Ok(entries) = std::fs::read_dir(&src_folder) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    move_recursive(&src_folder.join(&name), &dst_folder.join(&name), &mut logs);
-                }
-            }
-            if std::fs::read_dir(&src_folder).map(|mut d| d.next().is_none()).unwrap_or(false) {
-                let _ = std::fs::remove_dir(&src_folder);
-                logs.push(format!("[CLEANUP] Removed empty folder '{}'", item.source_folder));
-            }
-            actions_performed += 1;
-        }
-    }
+    tracing::info!(
+        dry_run = req.dry_run,
+        processed,
+        skipped,
+        "Artist sorter process completed"
+    );
 
     Ok(Json(serde_json::json!({
         "success": true,
         "dry_run": req.dry_run,
-        "processed_folders": actions_performed,
-        "skipped_folders": skipped_count,
+        "processed_folders": processed,
+        "skipped_folders": skipped,
         "logs": logs,
     })))
 }

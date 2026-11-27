@@ -1,3 +1,4 @@
+pub mod artist_matcher_service;
 pub mod browser_auth;
 
 use std::path::{Path, PathBuf};

@@ -1,6 +1,10 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, onMount, Show } from "solid-js";
 import { apiGet, apiPost } from "../api/client";
+import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
+import { resolveEntityStatus } from "../types/fsm";
+import { CustomSelect } from "./ui/CustomSelect";
+import { CustomSwitch } from "./ui/CustomSwitch";
 import { FolderOpen, Play, Square, Video } from "lucide-solid";
 
 interface VideoProbe {
@@ -9,35 +13,37 @@ interface VideoProbe {
   width?: number;
   height?: number;
   fps?: number;
-  bitrate_mbps?: number;
-  duration_seconds?: number;
   size_mb: number;
   is_hdr?: boolean;
-  warnings?: string[];
-  error?: string;
+}
+
+interface BatchState {
+  batchId: string | null;
+  progress: number;
+  statusText: string;
 }
 
 export function VideoOptimizer() {
-  const [ready, setReady] = createSignal(true);
   const [files, setFiles] = createSignal<VideoProbe[]>([]);
   const [resolution, setResolution] = createSignal("1080p");
   const [fps, setFps] = createSignal(30);
   const [crf, setCrf] = createSignal(20);
   const [toneMapHdr, setToneMapHdr] = createSignal(true);
-  const [batchId, setBatchId] = createSignal<string | null>(null);
-  const [progress, setProgress] = createSignal(0);
-  const [statusText, setStatusText] = createSignal("Idle");
 
-  let pollTimer: number | undefined;
+  const binFsm = createEntityFsm<null>("video-optimizer:binaries", null, "idle");
+  const batchFsm = createEntityFsm<BatchState>(
+    "video-optimizer:batch",
+    { batchId: null, progress: 0, statusText: "Idle" },
+    "idle"
+  );
 
   onMount(async () => {
     try {
       const st = await apiGet<{ ready: boolean }>("/api/video/status");
-      setReady(st.ready);
-    } catch {}
-    onCleanup(() => {
-      if (pollTimer) window.clearInterval(pollTimer);
-    });
+      binFsm.transitionTo(st.ready ? "active" : "disconnected", "Checked ffmpeg/ffprobe availability");
+    } catch {
+      binFsm.transitionTo("error", "Failed to query video status");
+    }
   });
 
   const pickFiles = async () => {
@@ -65,36 +71,54 @@ export function VideoOptimizer() {
         crf: crf(),
         tone_map_hdr: toneMapHdr(),
       });
-      setBatchId(res.batch_id);
-      setProgress(0);
-      setStatusText("Optimizing...");
+      batchFsm.transitionTo("active", "Batch optimization started", {
+        batchId: res.batch_id,
+        progress: 0,
+        statusText: "Optimizing...",
+      });
 
-      pollTimer = window.setInterval(async () => {
-        if (document.hidden || !batchId()) return;
+      batchFsm.setIntervalTracked(async () => {
+        const bid = batchFsm.data().batchId;
+        if (document.hidden || !bid) return;
         try {
-          const b = await apiGet<{ status: string; progress: number; completed: number; total: number; current_file: string }>(
-            `/api/video/batch/${batchId()}`
-          );
-          setProgress(b.progress);
-          setStatusText(`${b.completed}/${b.total} — ${b.current_file}`);
-          if (b.status !== "active") {
-            window.clearInterval(pollTimer);
-            setBatchId(null);
+          const b = await apiGet<{
+            status: string;
+            progress: number;
+            completed: number;
+            total: number;
+            current_file: string;
+          }>(`/api/video/batch/${bid}`);
+          const next = resolveEntityStatus(b);
+          batchFsm.setData({
+            batchId: next === "active" ? bid : null,
+            progress: b.progress,
+            statusText: `${b.completed}/${b.total} — ${b.current_file}`,
+          });
+          if (next !== "active") {
+            batchFsm.transitionTo(next, "Batch optimization finished", {
+              batchId: null,
+              progress: 100,
+              statusText: "Completed",
+            });
             toast.success("Batch optimization finished!");
           }
         } catch {}
       }, 800);
     } catch (e: any) {
+      batchFsm.transitionTo("error", e.message, undefined, e.message);
       toast.error(e.message);
     }
   };
 
   const cancelBatch = async () => {
-    if (!batchId()) return;
-    await apiPost(`/api/video/cancel-batch/${batchId()}`);
-    if (pollTimer) window.clearInterval(pollTimer);
-    setBatchId(null);
-    setStatusText("Cancelled");
+    const bid = batchFsm.data().batchId;
+    if (!bid) return;
+    await apiPost(`/api/video/cancel-batch/${bid}`);
+    batchFsm.transitionTo("idle", "Batch cancelled by user", {
+      batchId: null,
+      progress: 0,
+      statusText: "Cancelled",
+    });
   };
 
   return (
@@ -116,16 +140,19 @@ export function VideoOptimizer() {
             <FolderOpen class="w-4 h-4 text-blue-400" />
             Select Videos
           </button>
-          <Show when={batchId()} fallback={
-            <button
-              onClick={startBatch}
-              disabled={!files().length || !ready()}
-              class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
-            >
-              <Play class="w-3.5 h-3.5" />
-              Optimize ({files().length})
-            </button>
-          }>
+          <Show
+            when={batchFsm.status() === "active"}
+            fallback={
+              <button
+                onClick={startBatch}
+                disabled={!files().length || binFsm.status() !== "active"}
+                class="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <Play class="w-3.5 h-3.5" />
+                Optimize ({files().length})
+              </button>
+            }
+          >
             <button
               onClick={cancelBatch}
               class="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
@@ -140,16 +167,17 @@ export function VideoOptimizer() {
       <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
         <div>
           <label class="text-slate-400 block mb-1">Resolution</label>
-          <select
+          <CustomSelect
             value={resolution()}
-            onChange={(e) => setResolution(e.currentTarget.value)}
-            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
-          >
-            <option value="1080p">1080p</option>
-            <option value="720p">720p</option>
-            <option value="4k">4K</option>
-            <option value="original">Original</option>
-          </select>
+            options={[
+              { value: "1080p", label: "1080p" },
+              { value: "720p", label: "720p" },
+              { value: "4k", label: "4K" },
+              { value: "original", label: "Original" },
+            ]}
+            onChange={setResolution}
+            class="w-full"
+          />
         </div>
         <div>
           <label class="text-slate-400 block mb-1">Target FPS</label>
@@ -172,21 +200,18 @@ export function VideoOptimizer() {
           />
         </div>
         <div class="flex items-end pb-1">
-          <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
-            <input type="checkbox" checked={toneMapHdr()} onChange={(e) => setToneMapHdr(e.currentTarget.checked)} />
-            HDR → SDR BT.709
-          </label>
+          <CustomSwitch checked={toneMapHdr()} onChange={setToneMapHdr} label="HDR → SDR BT.709" />
         </div>
       </div>
 
-      <Show when={batchId()}>
+      <Show when={batchFsm.status() === "active"}>
         <div class="rounded-xl border border-blue-500/30 bg-blue-950/20 p-3 space-y-2">
           <div class="flex justify-between text-xs text-blue-200">
-            <span class="truncate">{statusText()}</span>
-            <span class="font-mono">{progress().toFixed(0)}%</span>
+            <span class="truncate">{batchFsm.data().statusText}</span>
+            <span class="font-mono">{batchFsm.data().progress.toFixed(0)}%</span>
           </div>
           <div class="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-            <div class="h-full bg-blue-500 transition-all" style={{ width: `${progress()}%` }} />
+            <div class="h-full bg-blue-500 transition-all" style={{ width: `${batchFsm.data().progress}%` }} />
           </div>
         </div>
       </Show>

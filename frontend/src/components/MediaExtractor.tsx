@@ -1,6 +1,8 @@
 import { createSignal, For, Show } from "solid-js";
 import { apiDownloadBlob, apiPost } from "../api/client";
+import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
+import { CustomSwitch } from "./ui/CustomSwitch";
 import { Archive, Download, Film, Search } from "lucide-solid";
 
 interface ExtractedItem {
@@ -17,12 +19,12 @@ export function MediaExtractor() {
   const [htmlInput, setHtmlInput] = createSignal("");
   const [deepRegex, setDeepRegex] = createSignal(true);
   const [includeBackgrounds, setIncludeBackgrounds] = createSignal(true);
-  const [loading, setLoading] = createSignal(false);
-  const [items, setItems] = createSignal<ExtractedItem[]>([]);
   const [selected, setSelected] = createSignal<Set<string>>(new Set());
 
+  const extractFsm = createEntityFsm<ExtractedItem[]>("media-extractor", [], "idle");
+
   const extract = async () => {
-    setLoading(true);
+    extractFsm.transitionTo("loading", "Extracting media");
     try {
       const res = await apiPost<{ success: boolean; items?: ExtractedItem[]; error?: string }>(
         "/api/media/extract",
@@ -35,16 +37,17 @@ export function MediaExtractor() {
         }
       );
       if (res.success && res.items) {
-        setItems(res.items);
         setSelected(new Set(res.items.map((i) => i.id)));
+        extractFsm.transitionTo("idle", `Extracted ${res.items.length} item(s)`, res.items);
         toast.success(`Extracted ${res.items.length} media item(s)`);
       } else {
-        toast.error(res.error || "Extraction failed");
+        const msg = res.error || "Extraction failed";
+        extractFsm.transitionTo("error", msg, [], msg);
+        toast.error(msg);
       }
     } catch (e: any) {
+      extractFsm.transitionTo("error", e.message, undefined, e.message);
       toast.error(e.message);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -55,7 +58,7 @@ export function MediaExtractor() {
     setSelected(next);
   };
 
-  const selectedItems = () => items().filter((i) => selected().has(i.id));
+  const selectedItems = () => extractFsm.data().filter((i) => selected().has(i.id));
 
   const saveLocal = async () => {
     const list = selectedItems();
@@ -130,46 +133,36 @@ export function MediaExtractor() {
             />
             <button
               onClick={extract}
-              disabled={loading()}
+              disabled={extractFsm.status() === "loading"}
               class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
             >
               <Search class="w-4 h-4" />
-              {loading() ? "Scanning..." : "Extract"}
+              {extractFsm.status() === "loading" ? "Scanning..." : "Extract"}
             </button>
           </div>
         </Show>
 
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
           <div class="flex gap-4">
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={deepRegex()} onChange={(e) => setDeepRegex(e.currentTarget.checked)} />
-              Deep Regex Scan
-            </label>
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeBackgrounds()}
-                onChange={(e) => setIncludeBackgrounds(e.currentTarget.checked)}
-              />
-              CSS Backgrounds
-            </label>
+            <CustomSwitch checked={deepRegex()} onChange={setDeepRegex} label="Deep Regex Scan" />
+            <CustomSwitch checked={includeBackgrounds()} onChange={setIncludeBackgrounds} label="CSS Backgrounds" />
           </div>
           <Show when={mode() === "html"}>
             <button
               onClick={extract}
-              disabled={loading()}
+              disabled={extractFsm.status() === "loading"}
               class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white cursor-pointer"
             >
-              {loading() ? "Scanning..." : "Extract from HTML"}
+              {extractFsm.status() === "loading" ? "Scanning..." : "Extract from HTML"}
             </button>
           </Show>
         </div>
       </div>
 
-      <Show when={items().length > 0}>
+      <Show when={extractFsm.data().length > 0}>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs text-slate-400">
-            Selected {selectedItems().length} / {items().length} items
+            Selected {selectedItems().length} / {extractFsm.data().length} items
           </span>
           <div class="flex gap-2">
             <button
@@ -190,7 +183,7 @@ export function MediaExtractor() {
         </div>
 
         <div class="flex flex-wrap items-stretch gap-3">
-          <For each={items()}>
+          <For each={extractFsm.data()}>
             {(item) => {
               const isChecked = () => selected().has(item.id);
               return (

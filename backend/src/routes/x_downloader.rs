@@ -108,6 +108,101 @@ fn extract_tweet_id(url: &str) -> Option<(String, String)> {
         .map(|c| ("i".to_string(), c[1].to_string()))
 }
 
+fn format_x_quality_label(width: Option<u64>, height: Option<u64>, bitrate: Option<u64>, is_gif: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let (Some(w), Some(h)) = (width, height) {
+        if w > 0 && h > 0 {
+            if h >= 1080 || w >= 1920 {
+                parts.push(format!("1080p ({w}x{h})"));
+            } else if h >= 720 || w >= 1280 {
+                parts.push(format!("720p ({w}x{h})"));
+            } else if h >= 480 || w >= 854 {
+                parts.push(format!("480p ({w}x{h})"));
+            } else if h >= 360 || w >= 640 {
+                parts.push(format!("360p ({w}x{h})"));
+            } else {
+                parts.push(format!("{w}x{h}"));
+            }
+        }
+    }
+    if let Some(b) = bitrate.filter(|&b| b > 0) {
+        let mbps = b as f64 / 1_000_000.0;
+        if mbps >= 1.0 {
+            parts.push(format!("{mbps:.1} Mbps"));
+        } else {
+            parts.push(format!("{} kbps", b / 1000));
+        }
+    }
+    if parts.is_empty() {
+        if is_gif { "GIF MP4".to_string() } else { "MP4 Video".to_string() }
+    } else {
+        parts.join(" - ")
+    }
+}
+
+fn parse_dimensions_from_url(url: &str) -> (Option<u64>, Option<u64>) {
+    let re = Regex::new(r"/(\d{2,4})x(\d{2,4})/").unwrap();
+    if let Some(c) = re.captures(url) {
+        let w = c[1].parse::<u64>().ok();
+        let h = c[2].parse::<u64>().ok();
+        return (w, h);
+    }
+    (None, None)
+}
+
+fn build_x_variants(raw_variants: Option<&Vec<serde_json::Value>>, fallback_w: Option<u64>, fallback_h: Option<u64>, is_gif: bool) -> Vec<serde_json::Value> {
+    let Some(v_arr) = raw_variants else {
+        return Vec::new();
+    };
+    let mut parsed: Vec<(u64, u64, Option<u64>, Option<u64>, Option<u64>, String)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    for v in v_arr {
+        let Some(vu) = v["url"].as_str().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let ct = v["content_type"].as_str().unwrap_or("");
+        // Skip HLS (.m3u8) and non-MP4 playlists which lack a fixed bitrate and report 0kbps
+        let is_mp4 = if !ct.is_empty() {
+            ct.eq_ignore_ascii_case("video/mp4")
+        } else {
+            !vu.to_lowercase().contains(".m3u8")
+        };
+        if !is_mp4 || !seen_urls.insert(vu.to_string()) {
+            continue;
+        }
+        let bitrate = v["bitrate"].as_u64().filter(|&b| b > 0);
+        let (mut w, mut h) = parse_dimensions_from_url(vu);
+        if w.is_none() || h.is_none() {
+            w = v["width"].as_u64().or(fallback_w);
+            h = v["height"].as_u64().or(fallback_h);
+        }
+        let area = w.unwrap_or(0) * h.unwrap_or(0);
+        parsed.push((bitrate.unwrap_or(0), area, bitrate, w, h, vu.to_string()));
+    }
+
+    parsed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let total = parsed.len();
+
+    parsed
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, _, bitrate, w, h, vu))| {
+            let mut label = format_x_quality_label(w, h, bitrate, is_gif);
+            if i == 0 && total > 1 {
+                label = format!("Best ({label})");
+            }
+            serde_json::json!({
+                "quality": label,
+                "url": vu,
+                "bitrate": bitrate,
+                "width": w,
+                "height": h,
+            })
+        })
+        .collect()
+}
+
 pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Value, String> {
     let (user, tweet_id) = extract_tweet_id(url)
         .ok_or_else(|| format!("Invalid X/Twitter URL: {url}"))?;
@@ -121,6 +216,16 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
                 let author_handle = tweet["author"]["screen_name"].as_str().unwrap_or(&user);
                 let author_avatar = tweet["author"]["avatar_url"].as_str().unwrap_or("");
                 let text = tweet["text"].as_str().unwrap_or("");
+                let mention_re = Regex::new(r"@([A-Za-z0-9_]{1,30})").unwrap();
+                let mut detected_handles: Vec<String> = Vec::new();
+                for cap in mention_re.captures_iter(text) {
+                    let h = &cap[1];
+                    if !h.eq_ignore_ascii_case(author_handle)
+                        && !detected_handles.iter().any(|x| x.eq_ignore_ascii_case(h))
+                    {
+                        detected_handles.push(h.to_string());
+                    }
+                }
                 let mut media_items = Vec::new();
 
                 if let Some(all_media) = tweet["media"]["all"].as_array() {
@@ -133,18 +238,17 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
                             continue;
                         }
                         let ext = if m_type == "video" || m_type == "gif" { "mp4" } else { "jpg" };
-                        let mut variants = Vec::new();
-                        if let Some(v_arr) = m["variants"].as_array() {
-                            for v in v_arr {
-                                if let Some(vu) = v["url"].as_str() {
-                                    variants.push(serde_json::json!({
-                                        "quality": format!("{}kbps", v["bitrate"].as_u64().unwrap_or(0) / 1000),
-                                        "url": vu,
-                                        "bitrate": v["bitrate"].as_u64(),
-                                    }));
-                                }
-                            }
-                        }
+                        let is_gif = m_type == "gif" || m_type == "animated_gif";
+                        let variants = build_x_variants(
+                            m["variants"].as_array(),
+                            m["width"].as_u64(),
+                            m["height"].as_u64(),
+                            is_gif,
+                        );
+                        let best_url = variants
+                            .first()
+                            .and_then(|v| v["url"].as_str())
+                            .unwrap_or(m_url);
                         let enc = urlencoding::encode(thumb);
                         media_items.push(serde_json::json!({
                             "id": format!("x_{tweet_id}_{idx}"),
@@ -154,10 +258,13 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
                             "author_name": author_name,
                             "author_handle": author_handle,
                             "author_avatar": author_avatar,
-                            "title": text.chars().take(80).collect::<String>(),
+                            "title": text.chars().take(120).collect::<String>(),
                             "full_text": text,
-                            "type": m_type,
-                            "url": m_url,
+                            "detected_handles": detected_handles,
+                            "original_author_handle": author_handle,
+                            "original_author_name": author_name,
+                            "type": if is_gif { "gif" } else { m_type },
+                            "url": best_url,
                             "preview_url": format!("/api/x/proxy?url={enc}"),
                             "filename": format!("{author_handle}_{tweet_id}_{}.{ext}", idx + 1),
                             "variants": variants,
@@ -183,13 +290,23 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
     }
 
     // Tier 2: yt-dlp fallback (supports authenticated/NSFW tweets when cookie is available)
-    let out = Command::new("yt-dlp")
-        .args(["-J", "--no-warnings", url])
+    tracing::warn!(tweet_id = %tweet_id, url = %url, "FxTwitter unavailable, trying yt-dlp fallback");
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(["-J", "--no-warnings"]);
+    if let Ok(Some(cookie)) = CookiesRepo::get(&state.pool, "x").await {
+        if !cookie.trim().is_empty() {
+            cmd.args(["--add-header", &format!("Cookie: {}", cookie.trim())]);
+        }
+    }
+    cmd.arg(url);
+    let out = cmd
         .output()
         .await
         .map_err(|e| format!("yt-dlp fallback failed: {e}"))?;
 
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        tracing::warn!(tweet_id = %tweet_id, stderr = %stderr.trim(), "yt-dlp X fallback failed");
         return Err("Failed to inspect tweet via FxTwitter and yt-dlp".to_string());
     }
 
@@ -197,9 +314,37 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
         .map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
     let title = info["title"].as_str().unwrap_or("X Post");
     let uploader = info["uploader_id"].as_str().unwrap_or(&user);
-    let media_url = info["url"].as_str().unwrap_or("");
     let thumb = info["thumbnail"].as_str().unwrap_or("");
     let enc = urlencoding::encode(thumb);
+
+    let mut ytdlp_formats: Vec<serde_json::Value> = Vec::new();
+    if let Some(fmts) = info["formats"].as_array() {
+        for f in fmts {
+            if f["ext"].as_str() == Some("mp4") {
+                if let Some(u) = f["url"].as_str() {
+                    let bitrate = f["tbr"].as_f64().map(|t| (t * 1000.0) as u64);
+                    ytdlp_formats.push(serde_json::json!({
+                        "url": u,
+                        "content_type": "video/mp4",
+                        "bitrate": bitrate,
+                        "width": f["width"].as_u64(),
+                        "height": f["height"].as_u64(),
+                    }));
+                }
+            }
+        }
+    }
+    let variants = build_x_variants(
+        Some(&ytdlp_formats),
+        info["width"].as_u64(),
+        info["height"].as_u64(),
+        false,
+    );
+    let media_url = variants
+        .first()
+        .and_then(|v| v["url"].as_str())
+        .or_else(|| info["url"].as_str())
+        .unwrap_or("");
 
     Ok(serde_json::json!({
         "tweet_id": tweet_id,
@@ -219,7 +364,7 @@ pub async fn inspect_x_url(state: &AppState, url: &str) -> Result<serde_json::Va
             "url": media_url,
             "preview_url": if thumb.is_empty() { serde_json::Value::Null } else { serde_json::json!(format!("/api/x/proxy?url={enc}")) },
             "filename": format!("{uploader}_{tweet_id}_1.mp4"),
-            "variants": [],
+            "variants": variants,
             "total_media_in_tweet": 1,
             "total_media_in_post": 1,
         }]
@@ -290,10 +435,15 @@ async fn download_local(
             job_id: "x".to_string(),
             status: FsmStatus::Idle,
             progress: 0.0,
+            current: 0,
             total,
+            success_count: 0,
+            failed_count: 0,
             completed: 0,
             current_file: String::new(),
             message: "Starting X download...".to_string(),
+            saved_path: base_dir.to_string_lossy().to_string(),
+            label: format!("X ({total} files)"),
             error: None,
             saved_files: Vec::new(),
             cancel_flag: cancel.clone(),

@@ -1,5 +1,6 @@
 import { createEffect, createSignal, Show } from "solid-js";
 import { apiGet, apiPost } from "../api/client";
+import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
 import { FolderOpen, RotateCcw, X } from "lucide-solid";
 
@@ -11,7 +12,7 @@ interface DownloadLocationDialogProps {
 
 export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
   const [pathInput, setPathInput] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const dirFsm = createEntityFsm<null>("download-location", null, "idle");
 
   createEffect(() => {
     if (props.open) {
@@ -22,7 +23,7 @@ export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
   });
 
   const handleBrowse = async () => {
-    setBusy(true);
+    dirFsm.transitionTo("loading", "Opening native folder picker");
     try {
       const res = await apiPost<{ success: boolean; current: string }>("/api/system/browse-folder");
       if (res.success) {
@@ -30,41 +31,41 @@ export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
         props.onUpdated(res.current);
         toast.success("Download folder updated");
       }
+      dirFsm.transitionTo("idle", "Folder picker finished");
     } catch (e: any) {
+      dirFsm.transitionTo("error", e.message, null, e.message);
       toast.error(e.message || "Failed to browse folder");
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleSave = async () => {
     if (!pathInput().trim()) return;
-    setBusy(true);
+    dirFsm.transitionTo("loading", "Saving download directory");
     try {
       const res = await apiPost<{ current: string }>("/api/system/download-dir", {
         path: pathInput().trim(),
       });
       props.onUpdated(res.current);
+      dirFsm.transitionTo("idle", "Download directory saved");
       toast.success("Download folder saved");
       props.onClose();
     } catch (e: any) {
+      dirFsm.transitionTo("error", e.message, null, e.message);
       toast.error(e.message || "Invalid directory");
-    } finally {
-      setBusy(false);
     }
   };
 
   const handleReset = async () => {
-    setBusy(true);
+    dirFsm.transitionTo("loading", "Resetting download directory");
     try {
       const res = await apiPost<{ current: string }>("/api/system/reset-download-dir");
       setPathInput(res.current);
       props.onUpdated(res.current);
+      dirFsm.transitionTo("idle", "Reset to default directory");
       toast.info("Reset to default Downloads folder");
     } catch (e: any) {
+      dirFsm.transitionTo("error", e.message, null, e.message);
       toast.error(e.message);
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -93,7 +94,7 @@ export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
               />
               <button
                 onClick={handleBrowse}
-                disabled={busy()}
+                disabled={dirFsm.status() === "loading"}
                 class="px-3 py-2 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 cursor-pointer shrink-0"
               >
                 Browse
@@ -104,7 +105,7 @@ export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
           <div class="flex items-center justify-between pt-2">
             <button
               onClick={handleReset}
-              disabled={busy()}
+              disabled={dirFsm.status() === "loading"}
               class="flex items-center gap-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
             >
               <RotateCcw class="w-3.5 h-3.5" />
@@ -119,7 +120,7 @@ export function DownloadLocationDialog(props: DownloadLocationDialogProps) {
               </button>
               <button
                 onClick={handleSave}
-                disabled={busy()}
+                disabled={dirFsm.status() === "loading"}
                 class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
               >
                 Save Path

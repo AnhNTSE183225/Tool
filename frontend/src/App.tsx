@@ -1,6 +1,10 @@
-import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js";
+import { createSignal, For, Match, onMount, Switch } from "solid-js";
 import { apiGet, apiPost } from "./api/client";
+import { createEntityFsm } from "./stores/fsm";
+import { refreshProviders } from "./stores/providers";
 import { toasts } from "./stores/toast";
+import { ProgressSnapshotDTO } from "./types/downloader";
+import { resolveEntityStatus } from "./types/fsm";
 import { SlidingNavTabs, NavTabItem } from "./components/SlidingNavTabs";
 import { Dashboard } from "./components/Dashboard";
 import { UnifiedDownloader } from "./components/UnifiedDownloader";
@@ -24,48 +28,52 @@ import {
 
 export function App() {
   const [currentTab, setCurrentTab] = createSignal("dashboard");
-  const [backendOnline, setBackendOnline] = createSignal(false);
   const [downloadDir, setDownloadDir] = createSignal("");
   const [locationOpen, setLocationOpen] = createSignal(false);
-  const [activeJobs, setActiveJobs] = createSignal(0);
 
-  let statusTimer: number | undefined;
-  let progressTimer: number | undefined;
+  const backendFsm = createEntityFsm<{ version: string }>("backend-health", { version: "" }, "disconnected");
+  const jobsFsm = createEntityFsm<{ activeCount: number }>("app-jobs-badge", { activeCount: 0 }, "idle");
 
   const checkStatus = async () => {
     try {
-      const st = await apiGet<{ status: string; downloads_dir: string }>("/api/status");
-      setBackendOnline(st.status === "ok");
+      const st = await apiGet<{ status: string; downloads_dir: string; version?: string }>("/api/status");
+      const next = st.status === "ok" ? "active" : "error";
+      backendFsm.transitionTo(next, "Health check response", { version: st.version || "2.0.0" });
       if (st.downloads_dir) setDownloadDir(st.downloads_dir);
-    } catch {
-      setBackendOnline(false);
+    } catch (e: any) {
+      backendFsm.transitionTo("disconnected", "Health check unreachable", undefined, e.message);
     }
   };
 
-  const pollProgress = async () => {
+  const pollProgressBadge = async () => {
     if (document.hidden) return;
     try {
-      const res = await apiGet<{ jobs: Array<{ status: string }> }>("/api/downloader/progress");
-      const active = (res.jobs || []).filter((j) => j.status === "active").length;
-      setActiveJobs(active);
+      const res = await apiGet<ProgressSnapshotDTO>("/api/downloader/progress");
+      const next = resolveEntityStatus(res);
+      jobsFsm.transitionTo(next, "Progress badge poll", { activeCount: res.active_count || 0 });
     } catch {}
   };
 
   onMount(() => {
     checkStatus();
-    statusTimer = window.setInterval(() => {
+    refreshProviders(false);
+    pollProgressBadge();
+    backendFsm.setIntervalTracked(() => {
       if (!document.hidden) checkStatus();
     }, 10000);
-    progressTimer = window.setInterval(pollProgress, 2000);
-    onCleanup(() => {
-      if (statusTimer) window.clearInterval(statusTimer);
-      if (progressTimer) window.clearInterval(progressTimer);
-    });
+    jobsFsm.setIntervalTracked(() => {
+      if (!document.hidden) pollProgressBadge();
+    }, 2500);
   });
 
   const navItems: NavTabItem[] = [
     { id: "dashboard", label: "Hub", icon: () => <Layers class="w-3.5 h-3.5" /> },
-    { id: "downloader", label: "Downloader", icon: () => <Download class="w-3.5 h-3.5" />, badge: activeJobs() > 0 },
+    {
+      id: "downloader",
+      label: "Downloader",
+      icon: () => <Download class="w-3.5 h-3.5" />,
+      badge: jobsFsm.status() === "active" && jobsFsm.data().activeCount > 0,
+    },
     { id: "sorter", label: "Artist Sorter", icon: () => <FolderSync class="w-3.5 h-3.5" /> },
     { id: "media", label: "Media", icon: () => <Film class="w-3.5 h-3.5" /> },
     { id: "video", label: "Video Opt", icon: () => <Video class="w-3.5 h-3.5" /> },
@@ -79,30 +87,23 @@ export function App() {
 
   return (
     <div class="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
-      {/* Top Navbar */}
       <header class="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-md">
         <div class="max-w-7xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div class="flex items-center gap-2 shrink-0">
             <div class="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center shadow-sm">
               <Terminal class="w-4 h-4 text-white" />
             </div>
-            <span class="font-bold text-sm tracking-tight text-white hidden sm:inline">
-              Tools Suite
-            </span>
+            <span class="font-bold text-sm tracking-tight text-white hidden sm:inline">Tools Suite</span>
             <span
               class={`w-2 h-2 rounded-full ${
-                backendOnline() ? "bg-emerald-400" : "bg-rose-500 animate-pulse"
+                backendFsm.status() === "active" ? "bg-emerald-400" : "bg-rose-500 animate-pulse"
               }`}
-              title={backendOnline() ? "Backend Online" : "Backend Offline"}
+              title={`Backend: ${backendFsm.status()}`}
             />
           </div>
 
           <div class="overflow-x-auto no-scrollbar max-w-full">
-            <SlidingNavTabs
-              items={navItems}
-              currentTab={currentTab()}
-              onSelectTab={setCurrentTab}
-            />
+            <SlidingNavTabs items={navItems} currentTab={currentTab()} onSelectTab={setCurrentTab} />
           </div>
 
           <button
@@ -116,19 +117,21 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5">
         <Switch>
           <Match when={currentTab() === "dashboard"}>
             <Dashboard
               onSelectTab={setCurrentTab}
-              backendOnline={backendOnline()}
+              backendOnline={backendFsm.status() === "active"}
               downloadDir={downloadDir()}
               onOpenLocationModal={() => setLocationOpen(true)}
             />
           </Match>
           <Match when={currentTab() === "downloader"}>
-            <UnifiedDownloader />
+            <UnifiedDownloader
+              downloadDir={downloadDir()}
+              onOpenLocationModal={() => setLocationOpen(true)}
+            />
           </Match>
           <Match when={currentTab() === "sorter"}>
             <ArtistSorter />
@@ -154,7 +157,6 @@ export function App() {
         onUpdated={(d) => setDownloadDir(d)}
       />
 
-      {/* Toasts */}
       <div class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none">
         <For each={toasts()}>
           {(t) => (

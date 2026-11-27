@@ -1,243 +1,125 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { apiDelete, apiDownloadBlob, apiGet, apiPost } from "../api/client";
-import { toast } from "../stores/toast";
-import { Archive, CheckCircle2, Download, Globe, History, LogIn, Search, Trash2 } from "lucide-solid";
+import { createSignal, For, onMount, Show } from "solid-js";
+import { apiGet } from "../api/client";
+import { createDownloaderStore } from "../stores/downloaderStore";
+import { refreshProviders } from "../stores/providers";
+import { AuthPlatformId, HistoryItemDTO } from "../types/downloader";
+import { CombineDock } from "./downloader/CombineDock";
+import { CookieModal } from "./downloader/CookieModal";
+import { DownloadJobsPanel } from "./downloader/DownloadJobsPanel";
+import { PlatformIcon } from "./downloader/PlatformLogos";
+import { PostGroupCard } from "./downloader/PostGroupCard";
+import { ProviderStatusBar } from "./downloader/ProviderStatusBar";
+import { CustomSelect } from "./ui/CustomSelect";
+import { CustomSwitch } from "./ui/CustomSwitch";
+import {
+  Archive,
+  Download,
+  Film,
+  FolderOpen,
+  FolderTree,
+  History,
+  Merge,
+  RefreshCw,
+  RotateCw,
+  Search,
+  Volume2,
+} from "lucide-solid";
 
-interface MediaItem {
-  id: string;
-  platform: string;
-  post_id: string;
-  author_name: string;
-  author_handle: string;
-  title: string;
-  type: string;
-  url: string;
-  preview_url?: string;
-  filename: string;
-  total_media_in_post?: number;
+interface UnifiedDownloaderProps {
+  downloadDir?: string;
+  onOpenLocationModal?: () => void;
 }
 
-interface ProviderStatus {
-  provider: string;
-  name: string;
-  status: string;
-  is_logged_in: boolean;
-  message: string;
-  needs_action: boolean;
-}
+const FOLDER_MODE_OPTIONS = [
+  { value: "smart", label: "Smart (Author / [Post ID])" },
+  { value: "author", label: "Author Only (author/file)" },
+  { value: "author_post", label: "Author + Post (author/id/file)" },
+  { value: "flat", label: "Flat (All in target root)" },
+];
 
-interface HistoryItem {
-  id: number;
-  platform: string;
-  author: string;
-  title: string;
-  file_path: string;
-  created_at?: string;
-}
-
-export function UnifiedDownloader() {
-  const [urlInput, setUrlInput] = createSignal("");
-  const [folderMode, setFolderMode] = createSignal("smart");
-  const [includeAt, setIncludeAt] = createSignal(false);
-  const [extractAudio, setExtractAudio] = createSignal(false);
-  const [inspecting, setInspecting] = createSignal(false);
-  const [items, setItems] = createSignal<MediaItem[]>([]);
-  const [selected, setSelected] = createSignal<Set<string>>(new Set());
-  const [providers, setProviders] = createSignal<Record<string, ProviderStatus>>({});
+export function UnifiedDownloader(props: UnifiedDownloaderProps) {
+  const store = createDownloaderStore();
+  const [cookieOpen, setCookieOpen] = createSignal(false);
+  const [cookiePlatform, setCookiePlatform] = createSignal<AuthPlatformId>("x");
   const [showHistory, setShowHistory] = createSignal(false);
-  const [history, setHistory] = createSignal<HistoryItem[]>([]);
-  const [loginBusy, setLoginBusy] = createSignal<string | null>(null);
-
-  let loginPollTimer: number | undefined;
-
-  const refreshProviders = async () => {
-    try {
-      const res = await apiGet<Record<string, ProviderStatus>>("/api/auth/providers-status");
-      setProviders(res);
-    } catch {}
-  };
-
-  const loadHistory = async () => {
-    try {
-      const res = await apiGet<{ items: HistoryItem[] }>("/api/downloader/history");
-      setHistory(res.items || []);
-    } catch {}
-  };
+  const [history, setHistory] = createSignal<HistoryItemDTO[]>([]);
 
   onMount(() => {
-    refreshProviders();
-    onCleanup(() => {
-      if (loginPollTimer) window.clearInterval(loginPollTimer);
-    });
+    refreshProviders(false);
+    store.startAdaptiveProgressPolling();
   });
 
-  const inspect = async () => {
-    const urls = urlInput()
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!urls.length) return;
-    setInspecting(true);
-    try {
-      const res = await apiPost<{ success: boolean; items: MediaItem[]; errors?: string[] }>(
-        "/api/downloader/inspect",
-        { urls }
-      );
-      if (res.items && res.items.length) {
-        setItems(res.items);
-        setSelected(new Set(res.items.map((i) => i.id)));
-        toast.success(`Found ${res.items.length} media item(s)`);
-      } else {
-        toast.error(res.errors?.[0] || "No media found");
-      }
-    } catch (e: any) {
-      toast.error(e.message);
-    } finally {
-      setInspecting(false);
+  const openCookieModal = (plat: AuthPlatformId) => {
+    setCookiePlatform(plat);
+    setCookieOpen(true);
+  };
+
+  const toggleHistory = async () => {
+    const next = !showHistory();
+    setShowHistory(next);
+    if (next) {
+      const res = await apiGet<{ items: HistoryItemDTO[] }>("/api/downloader/history").catch(() => ({
+        items: [],
+      }));
+      setHistory(res.items || []);
     }
   };
-
-  const toggleItem = (id: string) => {
-    const next = new Set(selected());
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setSelected(next);
-  };
-
-  const selectedItems = () =>
-    items()
-      .filter((i) => selected().has(i.id))
-      .map((i) => ({ ...i, extract_audio: extractAudio() }));
-
-  const downloadLocal = async () => {
-    const list = selectedItems();
-    if (!list.length) return;
-    try {
-      await apiPost("/api/downloader/download-local", {
-        items: list,
-        folder_mode: folderMode(),
-        include_at_symbol: includeAt(),
-      });
-      toast.success("Background download started!");
-    } catch (e: any) {
-      toast.error(e.message);
-    }
-  };
-
-  const downloadZip = async () => {
-    const list = selectedItems();
-    if (!list.length) return;
-    try {
-      await apiDownloadBlob(
-        "/api/downloader/download-zip",
-        { items: list, folder_mode: folderMode(), include_at_symbol: includeAt() },
-        "tools_suite_media.zip"
-      );
-      toast.success("ZIP downloaded!");
-    } catch (e: any) {
-      toast.error(e.message);
-    }
-  };
-
-  const launchBrowserLogin = async (platform: string) => {
-    setLoginBusy(platform);
-    try {
-      const res = await apiPost<{ success: boolean; message: string }>(
-        `/api/auth/launch-login/${platform}`
-      );
-      toast.info(res.message);
-      loginPollTimer = window.setInterval(async () => {
-        if (document.hidden) return;
-        const st = await apiGet<{ status: string; message: string }>(
-          `/api/auth/login-status/${platform}`
-        );
-        if (st.status === "success" || st.status === "error" || st.status === "cancelled") {
-          window.clearInterval(loginPollTimer);
-          setLoginBusy(null);
-          if (st.status === "success") {
-            toast.success(st.message);
-            refreshProviders();
-          } else {
-            toast.error(st.message);
-          }
-        }
-      }, 1500);
-    } catch (e: any) {
-      setLoginBusy(null);
-      toast.error(e.message);
-    }
-  };
-
-  const clearCookie = async (platform: string) => {
-    await apiDelete(`/api/auth/cookie/${platform}`);
-    toast.info(`Cleared ${platform.toUpperCase()} cookie`);
-    refreshProviders();
-  };
-
-  const authProviders = () => ["x", "pixiv", "inkbunny", "furaffinity"].map((k) => providers()[k]).filter(Boolean);
 
   return (
-    <div class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-        <div>
-          <h2 class="text-lg font-bold text-white flex items-center gap-2">
-            <Download class="w-5 h-5 text-indigo-400" />
-            Unified Downloader
-          </h2>
-          <p class="text-xs text-slate-400">X, Pixiv, TikTok, Inkbunny, FurAffinity & YouTube</p>
+    <div class={`space-y-5 ${store.mergeSelectedKeys().size > 0 ? "pb-24" : ""}`}>
+      {/* Header Card */}
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-xl">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-purple-600 flex items-center justify-center shadow-lg">
+            <Download class="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <h2 class="text-lg font-bold tracking-tight text-white flex flex-wrap items-center gap-2">
+              <span>Unified Downloader</span>
+              <span class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
+                X + Pixiv + TikTok + Inkbunny + FurAffinity + YouTube
+              </span>
+            </h2>
+            <p class="text-xs text-slate-400">
+              Multi-platform media inspection, post grouping, 2-level reordering, and automated folder sorting
+            </p>
+          </div>
         </div>
 
-        <button
-          onClick={() => {
-            const next = !showHistory();
-            setShowHistory(next);
-            if (next) loadHistory();
-          }}
-          class="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-        >
-          <History class="w-3.5 h-3.5 text-indigo-400" />
-          {showHistory() ? "Hide History" : "Download History"}
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <Show when={props.onOpenLocationModal}>
+            <button
+              type="button"
+              onClick={props.onOpenLocationModal}
+              class="h-9 px-3 rounded-lg border border-slate-800 bg-slate-950/70 hover:bg-slate-800 text-xs text-slate-300 flex items-center gap-2 cursor-pointer"
+            >
+              <FolderOpen class="w-3.5 h-3.5 text-blue-400" />
+              <span class="max-w-[140px] truncate">{props.downloadDir || "Downloads"}</span>
+            </button>
+          </Show>
+
+          <button
+            type="button"
+            onClick={toggleHistory}
+            class="h-9 px-3 rounded-lg border border-slate-800 bg-slate-950/70 hover:bg-slate-800 text-xs text-slate-300 flex items-center gap-1.5 cursor-pointer"
+          >
+            <History class="w-3.5 h-3.5 text-indigo-400" />
+            <span>{showHistory() ? "Hide History" : "History"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => refreshProviders(true)}
+            class="h-9 w-9 rounded-lg border border-slate-800 bg-slate-950/70 hover:bg-slate-800 text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
+            title="Re-check provider sessions"
+          >
+            <RefreshCw class="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      {/* Provider Auth Status Cards (Dynamic flex-stretch grid) */}
-      <div class="flex flex-wrap items-stretch gap-2.5">
-        <For each={authProviders()}>
-          {(p) => (
-            <div class="flex-1 min-w-[210px] rounded-xl border border-slate-800 bg-slate-900/50 p-3 flex items-center justify-between gap-2 text-xs">
-              <div class="min-w-0">
-                <div class="font-semibold text-white flex items-center gap-1.5">
-                  <Globe class="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>{p.name}</span>
-                  <Show when={p.is_logged_in}>
-                    <CheckCircle2 class="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  </Show>
-                </div>
-                <p class="text-[10px] text-slate-400 truncate mt-0.5">{p.message}</p>
-              </div>
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => launchBrowserLogin(p.provider)}
-                  disabled={loginBusy() === p.provider}
-                  class="px-2 py-1 rounded-md bg-indigo-600/80 hover:bg-indigo-500 text-[10px] font-medium text-white flex items-center gap-1 cursor-pointer"
-                >
-                  <LogIn class="w-3 h-3" />
-                  {loginBusy() === p.provider ? "Waiting..." : "Login"}
-                </button>
-                <Show when={p.is_logged_in}>
-                  <button
-                    onClick={() => clearCookie(p.provider)}
-                    class="p-1 rounded-md text-slate-400 hover:text-rose-400 cursor-pointer"
-                    title="Clear Cookie"
-                  >
-                    <Trash2 class="w-3.5 h-3.5" />
-                  </button>
-                </Show>
-              </div>
-            </div>
-          )}
-        </For>
-      </div>
+      {/* 6 Provider Cards + Active Login Banner */}
+      <ProviderStatusBar onOpenCookieModal={openCookieModal} />
 
       <Show when={showHistory()}>
         <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-3 max-h-60 overflow-y-auto space-y-1.5">
@@ -255,103 +137,305 @@ export function UnifiedDownloader() {
         </div>
       </Show>
 
-      {/* URL Input & Controls */}
-      <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
-        <textarea
-          rows={3}
-          value={urlInput()}
-          onInput={(e) => setUrlInput(e.currentTarget.value)}
-          placeholder="Paste one or more URLs (one per line): X, Pixiv, TikTok, Inkbunny, FurAffinity, YouTube..."
-          class="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-        />
+      {/* URL Input & Folder Organization */}
+      <div class="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            <span class="font-medium text-slate-300">
+              Paste URLs or Post Links <span class="text-slate-500 font-normal">(One per line or space-separated)</span>
+            </span>
+          </div>
+          <textarea
+            rows={3}
+            value={store.inputText()}
+            onInput={(e) => store.setInputText(e.currentTarget.value)}
+            placeholder="https://x.com/...  https://www.pixiv.net/artworks/...  https://inkbunny.net/s/...  https://www.furaffinity.net/view/..."
+            class="w-full rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+          />
+        </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div class="flex flex-wrap items-center gap-3 text-slate-300">
-            <select
-              value={folderMode()}
-              onChange={(e) => setFolderMode(e.currentTarget.value)}
-              class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div class="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => store.inspect()}
+              disabled={store.inspectFsm.status() === "loading" || !store.inputText().trim()}
+              class="h-9 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
             >
-              <option value="smart">Folder: Smart</option>
-              <option value="author">Folder: Author</option>
-              <option value="author_post">Folder: Author / Post</option>
-              <option value="flat">Folder: Flat</option>
-            </select>
+              <Show
+                when={store.inspectFsm.status() === "loading"}
+                fallback={
+                  <>
+                    <Search class="w-3.5 h-3.5" />
+                    <span>Extract & Inspect</span>
+                  </>
+                }
+              >
+                <RotateCw class="w-3.5 h-3.5 animate-spin" />
+                <span>Extracting Media...</span>
+              </Show>
+            </button>
 
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={includeAt()} onChange={(e) => setIncludeAt(e.currentTarget.checked)} />
-              Include @ prefix
-            </label>
-            <label class="flex items-center gap-1.5 cursor-pointer">
-              <input type="checkbox" checked={extractAudio()} onChange={(e) => setExtractAudio(e.currentTarget.checked)} />
-              Extract MP3
-            </label>
+            <Show when={store.items().length > 0}>
+              <button
+                type="button"
+                onClick={() => store.clearResults()}
+                class="h-9 px-3 rounded-lg text-xs text-slate-400 hover:text-rose-400 cursor-pointer"
+              >
+                Clear Results
+              </button>
+            </Show>
           </div>
 
-          <button
-            onClick={inspect}
-            disabled={inspecting()}
-            class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-          >
-            <Search class="w-4 h-4" />
-            {inspecting() ? "Inspecting..." : "Inspect URLs"}
-          </button>
+          <div class="flex flex-wrap items-center gap-4 text-xs bg-slate-950/80 px-4 py-2 rounded-xl border border-slate-800/80">
+            <div class="flex items-center gap-2">
+              <FolderTree class="w-3.5 h-3.5 text-indigo-400" />
+              <span class="text-slate-400">Author Folder:</span>
+              <CustomSelect
+                value={store.folderMode()}
+                options={FOLDER_MODE_OPTIONS}
+                onChange={store.setFolderMode}
+              />
+            </div>
+
+            <CustomSwitch
+              checked={store.includeAtSymbol()}
+              onChange={store.setIncludeAtSymbol}
+              label="Include '@'"
+            />
+
+            <div class="flex items-center gap-2">
+              <span class="text-slate-400">Subfolder:</span>
+              <input
+                type="text"
+                placeholder="Optional (e.g. Processing)"
+                value={store.subfolder()}
+                onInput={(e) => store.setSubfolder(e.currentTarget.value)}
+                class="bg-slate-900 border border-slate-800 rounded-md px-2 py-1 text-xs text-slate-200 w-36 font-mono focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+          </div>
         </div>
       </div>
 
-      {/* Results */}
-      <Show when={items().length > 0}>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="text-xs text-slate-400">
-            Selected {selectedItems().length} / {items().length} items
-          </span>
-          <div class="flex gap-2">
-            <button
-              onClick={downloadLocal}
-              class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
-            >
-              <Download class="w-3.5 h-3.5" />
-              Download Local
-            </button>
-            <button
-              onClick={downloadZip}
-              class="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Archive class="w-3.5 h-3.5" />
-              Download ZIP
-            </button>
+      {/* Persistent Background Download Jobs Tracker */}
+      <DownloadJobsPanel
+        status={store.downloadFsm.status()}
+        progress={store.downloadFsm.data()}
+        onCancelJob={store.handleCancelJob}
+        onClearJobs={store.handleClearJobs}
+      />
+
+      {/* Results Toolbar & Post Groups */}
+      <Show when={store.items().length > 0}>
+        <div class="space-y-4">
+          <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-900/60 border border-slate-800 p-3 rounded-xl">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => store.setPlatformFilter("all")}
+                class={`h-8 px-3 rounded-lg text-xs font-medium cursor-pointer ${
+                  store.platformFilter() === "all" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                }`}
+              >
+                All ({store.counts().all})
+              </button>
+              <For each={["x", "pixiv", "tiktok", "inkbunny", "furaffinity", "youtube"]}>
+                {(plat) => (
+                  <Show when={(store.counts()[plat] || 0) > 0}>
+                    <button
+                      type="button"
+                      onClick={() => store.setPlatformFilter(plat)}
+                      class={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                        store.platformFilter() === plat
+                          ? "bg-slate-700 text-white"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      <PlatformIcon platform={plat} class="w-3 h-3" />
+                      <span class="capitalize">{plat}</span>
+                      <span>({store.counts()[plat]})</span>
+                    </button>
+                  </Show>
+                )}
+              </For>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="flex items-center gap-1 border-r border-slate-800 pr-2">
+                <button
+                  type="button"
+                  onClick={() => store.selectAll()}
+                  class="h-8 px-2 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => store.invertSelection()}
+                  class="h-8 px-2 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Invert
+                </button>
+                <button
+                  type="button"
+                  onClick={() => store.clearSelection()}
+                  class="h-8 px-2 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+
+              <Show when={store.postGroups().length >= 2}>
+                <div class="flex items-center gap-1 border-r border-slate-800 pr-2">
+                  <Show
+                    when={store.mergeSelectedKeys().size >= 2}
+                    fallback={
+                      <button
+                        type="button"
+                        onClick={() => store.handleCombineGroups(store.postGroups().map((g) => g.groupKey))}
+                        class="h-8 px-2.5 rounded-lg border border-purple-500/40 text-purple-300 hover:bg-purple-950/40 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Merge class="w-3.5 h-3.5" />
+                        Combine All ({store.postGroups().length})
+                      </button>
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => store.handleCombineGroups(Array.from(store.mergeSelectedKeys()))}
+                      class="h-8 px-2.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Merge class="w-3.5 h-3.5" />
+                      Combine Selected ({store.mergeSelectedKeys().size})
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+
+              <Show when={store.hasVideos()}>
+                <div class="flex items-center gap-1 border-r border-slate-800 pr-2">
+                  <button
+                    type="button"
+                    onClick={() => store.handleSetAllToMp3()}
+                    class="h-8 px-2.5 rounded-lg border border-amber-500/40 text-amber-400 hover:bg-amber-950/30 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Volume2 class="w-3.5 h-3.5" />
+                    All to MP3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => store.handleSetAllToVideo()}
+                    class="h-8 px-2.5 rounded-lg text-slate-400 hover:text-white text-[11px] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Film class="w-3.5 h-3.5 text-indigo-400" />
+                    All to Video
+                  </button>
+                </div>
+              </Show>
+
+              <button
+                type="button"
+                onClick={() => store.handleDownloadLocal()}
+                disabled={store.selectedIds().size === 0}
+                class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download class="w-3.5 h-3.5" />
+                <span>
+                  {store.downloadFsm.status() === "active"
+                    ? `Queue Download (${store.selectedIds().size})`
+                    : `Download (${store.selectedIds().size})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => store.handleDownloadZip()}
+                disabled={store.downloadFsm.status() === "active" || store.selectedIds().size === 0}
+                class="h-8 px-3 rounded-lg border border-slate-800 text-slate-300 hover:bg-slate-800 disabled:opacity-40 text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Archive class="w-3.5 h-3.5 text-amber-400" />
+                <span>ZIP Bundle</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="space-y-6">
+            <For each={store.postGroups()}>
+              {(group) => (
+                <PostGroupCard
+                  group={group}
+                  totalGroupCount={store.postGroups().length}
+                  includeAtSymbol={store.includeAtSymbol()}
+                  selectedIds={store.selectedIds()}
+                  selectedVariants={store.selectedVariants()}
+                  audioExtractMap={store.audioExtractMap()}
+                  mergeSelectedKeys={store.mergeSelectedKeys()}
+                  namingMode={store.groupNamingMode()[group.groupKey] || "off"}
+                  isEditing={store.editingPostKey() === group.groupKey}
+                  editArtistName={store.editArtistName()}
+                  editFolderName={store.editFolderName()}
+                  collapsedSubGroups={store.collapsedSubGroups()}
+                  draggedSubGroup={store.draggedSubGroup()}
+                  dragOverSubGroupKey={store.dragOverSubGroupKey()}
+                  draggedItem={store.draggedItem()}
+                  dragOverItemId={store.dragOverItemId()}
+                  onStartEdit={(grp) => {
+                    store.setEditingPostKey(grp.groupKey);
+                    store.setEditArtistName(grp.authorHandle);
+                    store.setEditFolderName(
+                      grp.postFolderName || (grp.platform === "pixiv" ? grp.title : grp.postId)
+                    );
+                  }}
+                  onCancelEdit={() => store.setEditingPostKey(null)}
+                  onChangeEditArtist={store.setEditArtistName}
+                  onChangeEditFolder={store.setEditFolderName}
+                  onSaveRename={store.handleSaveRename}
+                  onToggleMergeSelect={store.toggleMergeSelect}
+                  onCombineSelected={() => store.handleCombineGroups(Array.from(store.mergeSelectedKeys()))}
+                  onUncombine={store.handleUncombineGroup}
+                  onToggleSelectGroup={store.toggleSelectGroup}
+                  onSetAllToMp3={store.handleSetAllToMp3}
+                  onSetAllToVideo={store.handleSetAllToVideo}
+                  onSetNamingMode={(gk, mode) => store.setGroupNamingMode((prev) => ({ ...prev, [gk]: mode }))}
+                  onReverseGroup={store.handleReverseGroupOrder}
+                  onReverseSubGroups={store.handleReverseSubGroupsOrder}
+                  onToggleCollapseAll={store.toggleCollapseAllSubGroups}
+                  onToggleCollapseSub={store.toggleCollapseSubGroup}
+                  onToggleSelectSub={store.toggleSelectSubGroup}
+                  onMoveSubOffset={store.handleMoveSubGroupByOffset}
+                  onReorderSub={store.handleReorderSubGroup}
+                  onDetachSub={store.handleDetachSubGroup}
+                  onSelectAuthor={store.handleSelectAuthor}
+                  onSetDraggedSub={store.setDraggedSubGroup}
+                  onSetDragOverSub={store.setDragOverSubGroupKey}
+                  onToggleSelectItem={store.toggleSelect}
+                  onMoveItemOffset={store.handleMoveItemByOffset}
+                  onReorderItem={store.handleReorderItem}
+                  onSetDraggedItem={store.setDraggedItem}
+                  onSetDragOverItem={store.setDragOverItemId}
+                  onSelectVariant={(id, url) => store.setSelectedVariants((prev) => ({ ...prev, [id]: url }))}
+                  onToggleAudio={(id, chk) => store.setAudioExtractMap((prev) => ({ ...prev, [id]: chk }))}
+                  onYouTubeFormat={store.setYouTubeItemFormat}
+                />
+              )}
+            </For>
           </div>
         </div>
-
-        <div class="flex flex-wrap items-stretch gap-3">
-          <For each={items()}>
-            {(item) => {
-              const isChecked = () => selected().has(item.id);
-              return (
-                <div
-                  onClick={() => toggleItem(item.id)}
-                  class={`flex-1 min-w-[190px] max-w-[260px] rounded-xl border p-2.5 cursor-pointer transition-colors ${
-                    isChecked()
-                      ? "border-indigo-500/70 bg-indigo-950/20"
-                      : "border-slate-800 bg-slate-900/40 opacity-60"
-                  }`}
-                >
-                  <div class="aspect-square rounded-lg bg-slate-950 overflow-hidden flex items-center justify-center mb-2">
-                    <Show
-                      when={item.preview_url}
-                      fallback={<span class="text-[10px] font-mono text-slate-500 uppercase">{item.type}</span>}
-                    >
-                      <img src={item.preview_url} alt={item.filename} class="w-full h-full object-cover" loading="lazy" />
-                    </Show>
-                  </div>
-                  <div class="text-[11px] font-semibold text-white truncate">{item.author_handle}</div>
-                  <div class="text-[10px] font-mono text-slate-400 truncate">{item.filename}</div>
-                </div>
-              );
-            }}
-          </For>
-        </div>
       </Show>
+
+      <CombineDock
+        markedKeys={store.mergeSelectedKeys()}
+        groups={store.postGroups()}
+        onClear={() => store.setMergeSelectedKeys(new Set<string>())}
+        onCombine={store.handleCombineGroups}
+      />
+
+      <CookieModal
+        open={cookieOpen()}
+        platform={cookiePlatform()}
+        onClose={() => setCookieOpen(false)}
+      />
     </div>
   );
 }

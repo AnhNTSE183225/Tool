@@ -102,7 +102,11 @@ if ($stopSentinel) {
 Stop-PidTree -TargetPid $shipperPid -Label "Shipper"
 
 Write-StopLog "[3/3] Finalizing VictoriaLogs..." "Cyan"
-if (-not $KeepLogger -and $loggerOwned -and $loggerPid -gt 4) {
+$otherShippers = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*ship-logs.ps1*" -and $_.ProcessId -ne $shipperPid }
+if ($otherShippers) {
+    Write-StopLog "  [VictoriaLogs] Other active log shipper(s) detected; keeping shared VictoriaLogs (PID $loggerPid) running." "DarkGray"
+} elseif (-not $KeepLogger -and $loggerOwned -and $loggerPid -gt 4) {
     Stop-PidTree -TargetPid $loggerPid -Label "VictoriaLogs"
 } elseif ($loggerPid -gt 4) {
     Write-StopLog "  [VictoriaLogs] Shared/KeepLogger active; leaving PID $loggerPid running." "DarkGray"

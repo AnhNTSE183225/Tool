@@ -488,7 +488,7 @@ async fn optimize_batch(
             match execute_ffmpeg_job(st.clone(), jid.clone(), single_req, cancel.clone()).await {
                 Ok((out_path, out_size)) => {
                     if let Some(j) = st.video_jobs.write().get_mut(&jid) {
-                        j.status = FsmStatus::Idle;
+                        transition_status(&format!("video:{jid}"), &mut j.status, FsmStatus::Idle, "Batch item completed");
                         j.progress = 100.0;
                         j.output_path = Some(out_path);
                         j.output_size = Some(out_size);
@@ -499,7 +499,7 @@ async fn optimize_batch(
                 }
                 Err(e) => {
                     if let Some(j) = st.video_jobs.write().get_mut(&jid) {
-                        j.status = FsmStatus::Error;
+                        transition_status(&format!("video:{jid}"), &mut j.status, FsmStatus::Error, &e);
                         j.error = Some(e);
                     }
                     if let Some(b) = st.video_batches.write().get_mut(&bid) {

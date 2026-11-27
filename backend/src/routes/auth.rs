@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::fsm::FsmStatus;
 use crate::repositories::CookiesRepo;
 use crate::services::browser_auth;
 use crate::state::AppState;
@@ -7,8 +8,21 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use parking_lot::RwLock;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+static PROVIDERS_CACHE: OnceLock<RwLock<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+
+fn providers_cache() -> &'static RwLock<Option<(Instant, serde_json::Value)>> {
+    PROVIDERS_CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn invalidate_providers_cache() {
+    *providers_cache().write() = None;
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CookieInput {
@@ -36,12 +50,10 @@ async fn validate_pixiv(state: &AppState) -> serde_json::Value {
         return serde_json::json!({
             "provider": "pixiv",
             "name": "Pixiv",
-            "status": "logged_out",
-            "is_logged_in": false,
+            "status": FsmStatus::Disconnected,
             "username": null,
             "r18_viewable": false,
             "message": "Not logged in (R-18 works blocked)",
-            "needs_action": true,
         });
     };
 
@@ -50,7 +62,7 @@ async fn validate_pixiv(state: &AppState) -> serde_json::Value {
         .get("https://www.pixiv.net/touch/ajax/user/self/status")
         .header("Referer", "https://www.pixiv.net/")
         .header("Cookie", &cookie)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
     {
@@ -71,35 +83,29 @@ async fn validate_pixiv(state: &AppState) -> serde_json::Value {
                     return serde_json::json!({
                         "provider": "pixiv",
                         "name": "Pixiv",
-                        "status": "logged_in",
-                        "is_logged_in": true,
+                        "status": FsmStatus::Active,
                         "username": username,
                         "r18_viewable": r18,
                         "message": msg,
-                        "needs_action": !r18,
                     });
                 }
             }
             serde_json::json!({
                 "provider": "pixiv",
                 "name": "Pixiv",
-                "status": "logged_out",
-                "is_logged_in": false,
+                "status": FsmStatus::Disconnected,
                 "username": null,
                 "r18_viewable": false,
                 "message": "Session expired / Logged out (R-18 blocked)",
-                "needs_action": true,
             })
         }
         Err(e) => serde_json::json!({
             "provider": "pixiv",
             "name": "Pixiv",
-            "status": "error",
-            "is_logged_in": false,
+            "status": FsmStatus::Error,
             "username": null,
             "r18_viewable": false,
             "message": format!("Check failed: {e}"),
-            "needs_action": true,
         }),
     }
 }
@@ -109,10 +115,8 @@ async fn validate_x(state: &AppState) -> serde_json::Value {
         return serde_json::json!({
             "provider": "x",
             "name": "X / Twitter",
-            "status": "logged_out",
-            "is_logged_in": false,
+            "status": FsmStatus::Disconnected,
             "message": "Not logged in (Age-restricted posts blocked)",
-            "needs_action": true,
         });
     };
     let has_auth_token = cookie.contains("auth_token");
@@ -120,7 +124,7 @@ async fn validate_x(state: &AppState) -> serde_json::Value {
         .http
         .get("https://x.com/home")
         .header("Cookie", &cookie)
-        .timeout(std::time::Duration::from_secs(6))
+        .timeout(Duration::from_secs(6))
         .send()
         .await
     {
@@ -130,19 +134,15 @@ async fn validate_x(state: &AppState) -> serde_json::Value {
                 serde_json::json!({
                     "provider": "x",
                     "name": "X / Twitter",
-                    "status": "logged_out",
-                    "is_logged_in": false,
+                    "status": FsmStatus::Disconnected,
                     "message": "Session expired / Logged out (Age-restricted media blocked)",
-                    "needs_action": true,
                 })
             } else {
                 serde_json::json!({
                     "provider": "x",
                     "name": "X / Twitter",
-                    "status": "logged_in",
-                    "is_logged_in": true,
+                    "status": FsmStatus::Active,
                     "message": "Logged in (Age-restricted access active)",
-                    "needs_action": false,
                 })
             }
         }
@@ -151,19 +151,15 @@ async fn validate_x(state: &AppState) -> serde_json::Value {
                 serde_json::json!({
                     "provider": "x",
                     "name": "X / Twitter",
-                    "status": "logged_in",
-                    "is_logged_in": true,
+                    "status": FsmStatus::Active,
                     "message": "Logged in (Session token saved)",
-                    "needs_action": false,
                 })
             } else {
                 serde_json::json!({
                     "provider": "x",
                     "name": "X / Twitter",
-                    "status": "error",
-                    "is_logged_in": false,
+                    "status": FsmStatus::Error,
                     "message": format!("Check failed: {e}"),
-                    "needs_action": true,
                 })
             }
         }
@@ -175,39 +171,34 @@ async fn validate_inkbunny(state: &AppState) -> serde_json::Value {
         return serde_json::json!({
             "provider": "inkbunny",
             "name": "Inkbunny",
-            "status": "logged_out",
-            "is_logged_in": false,
+            "status": FsmStatus::Disconnected,
             "message": "Not logged in (Adult submissions blocked)",
-            "needs_action": true,
         });
     };
     match state
         .http
         .get("https://inkbunny.net/account.php")
         .header("Cookie", &cookie)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
     {
         Ok(resp) => {
             let text = resp.text().await.unwrap_or_default();
-            let logged_in = text.contains("logout.php") || text.contains("My Account");
+            let lower = text.to_lowercase();
+            let logged_in = lower.contains("logout") || lower.contains("my account");
             serde_json::json!({
                 "provider": "inkbunny",
                 "name": "Inkbunny",
-                "status": if logged_in { "logged_in" } else { "logged_out" },
-                "is_logged_in": logged_in,
+                "status": if logged_in { FsmStatus::Active } else { FsmStatus::Disconnected },
                 "message": if logged_in { "Logged in (Full gallery access)" } else { "Session expired / Logged out" },
-                "needs_action": !logged_in,
             })
         }
         Err(_) => serde_json::json!({
             "provider": "inkbunny",
             "name": "Inkbunny",
-            "status": "logged_in",
-            "is_logged_in": true,
+            "status": FsmStatus::Active,
             "message": "Session cookie saved",
-            "needs_action": false,
         }),
     }
 }
@@ -217,20 +208,16 @@ async fn validate_furaffinity(state: &AppState) -> serde_json::Value {
         return serde_json::json!({
             "provider": "furaffinity",
             "name": "FurAffinity",
-            "status": "logged_out",
-            "is_logged_in": false,
+            "status": FsmStatus::Disconnected,
             "message": "Not logged in (NSFW / Mature submissions blocked)",
-            "needs_action": true,
         });
     };
     let has_ab = cookie.contains("a=") && cookie.contains("b=");
     serde_json::json!({
         "provider": "furaffinity",
         "name": "FurAffinity",
-        "status": if has_ab { "logged_in" } else { "logged_out" },
-        "is_logged_in": has_ab,
+        "status": if has_ab { FsmStatus::Active } else { FsmStatus::Disconnected },
         "message": if has_ab { "Logged in (Session cookies saved)" } else { "Missing a/b session cookies" },
-        "needs_action": !has_ab,
     })
 }
 
@@ -238,6 +225,14 @@ async fn get_providers_status(
     State(state): State<AppState>,
     Query(q): Query<ProvidersQuery>,
 ) -> Json<serde_json::Value> {
+    if !q.force_check {
+        if let Some((ts, cached)) = providers_cache().read().as_ref() {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return Json(cached.clone());
+            }
+        }
+    }
+
     tracing::debug!(force_check = q.force_check, "Checking provider statuses");
     let (pixiv, x, inkbunny, furaffinity) = tokio::join!(
         validate_pixiv(&state),
@@ -246,29 +241,27 @@ async fn get_providers_status(
         validate_furaffinity(&state)
     );
 
-    Json(serde_json::json!({
+    let payload = serde_json::json!({
         "x": x,
         "pixiv": pixiv,
         "tiktok": {
             "provider": "tiktok",
             "name": "TikTok",
-            "status": "ready",
-            "is_logged_in": true,
-            "message": "Engine Ready (No login required)",
-            "needs_action": false,
+            "status": FsmStatus::Active,
+            "message": "Engine Ready (HD Clean Stream)",
         },
         "inkbunny": inkbunny,
         "furaffinity": furaffinity,
         "youtube": {
             "provider": "youtube",
             "name": "YouTube",
-            "status": "ready",
-            "is_logged_in": true,
-            "message": "Engine Ready (Video & MP3 Audio)",
-            "needs_action": false,
+            "status": FsmStatus::Active,
+            "message": "Ready (Video & MP3)",
         },
         "checked_at": chrono::Utc::now().timestamp(),
-    }))
+    });
+    *providers_cache().write() = Some((Instant::now(), payload.clone()));
+    Json(payload)
 }
 
 async fn get_all_cookies_status(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
@@ -278,13 +271,12 @@ async fn get_all_cookies_status(State(state): State<AppState>) -> AppResult<Json
         map.insert(
             r.service,
             serde_json::json!({
-                "has_cookie": true,
-                "status": r.status,
+                "status": FsmStatus::Active,
                 "updated_at": r.updated_at,
             }),
         );
     }
-    let missing = || serde_json::json!({ "has_cookie": false, "status": "missing", "updated_at": null });
+    let missing = || serde_json::json!({ "status": FsmStatus::Disconnected, "updated_at": null });
     Ok(Json(serde_json::json!({
         "pixiv": map.get("pixiv").cloned().unwrap_or_else(missing),
         "x": map.get("x").cloned().unwrap_or_else(missing),
@@ -308,6 +300,7 @@ async fn save_cookie(
         return Err(AppError::BadRequest("Cookie content cannot be empty.".to_string()));
     }
     CookiesRepo::set(&state.pool, &p, req.cookie.trim(), "valid").await?;
+    invalidate_providers_cache();
     Ok(Json(serde_json::json!({
         "success": true,
         "message": format!("{} cookie saved successfully.", p.to_uppercase()),
@@ -320,6 +313,7 @@ async fn delete_cookie(
 ) -> AppResult<Json<serde_json::Value>> {
     let p = platform.to_lowercase();
     CookiesRepo::delete(&state.pool, &p).await?;
+    invalidate_providers_cache();
     Ok(Json(serde_json::json!({
         "success": true,
         "message": format!("{} cookie cleared.", p.to_uppercase()),
@@ -331,10 +325,10 @@ async fn launch_login(
     Path(platform): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let p = platform.to_lowercase();
-    let msg = browser_auth::launch_browser_login(state, p.clone())
+    let msg = browser_auth::launch_browser_login(state, p)
         .map_err(AppError::BadRequest)?;
     Ok(Json(serde_json::json!({
-        "success": true,
+        "status": FsmStatus::Active,
         "message": msg,
     })))
 }
@@ -346,16 +340,12 @@ async fn login_status(
     let p = platform.to_lowercase();
     let sessions = state.auth_sessions.read();
     if let Some(s) = sessions.get(&p) {
+        if s.status == FsmStatus::Idle && s.cookie.is_some() {
+            invalidate_providers_cache();
+        }
         Json(serde_json::json!({
             "platform": s.platform,
-            "status": match s.status {
-                crate::fsm::FsmStatus::Active | crate::fsm::FsmStatus::Loading => "in_progress",
-                crate::fsm::FsmStatus::Idle if s.cookie.is_some() => "success",
-                crate::fsm::FsmStatus::Idle => "cancelled",
-                crate::fsm::FsmStatus::Error => "error",
-                _ => "idle",
-            },
-            "fsm_status": s.status,
+            "status": s.status,
             "message": s.message,
             "cookie": s.cookie,
             "error": s.error,
@@ -363,8 +353,7 @@ async fn login_status(
     } else {
         Json(serde_json::json!({
             "platform": p,
-            "status": "idle",
-            "fsm_status": "idle",
+            "status": FsmStatus::Idle,
             "message": "No active login session.",
         }))
     }
@@ -379,12 +368,12 @@ async fn cancel_login(
     if let Some(s) = sessions.get_mut(&p) {
         s.cancel_requested = true;
         return Json(serde_json::json!({
-            "success": true,
+            "status": FsmStatus::Idle,
             "message": "Cancellation requested.",
         }));
     }
     Json(serde_json::json!({
-        "success": false,
+        "status": FsmStatus::Idle,
         "message": "No session to cancel.",
     }))
 }

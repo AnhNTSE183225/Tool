@@ -1,4 +1,3 @@
-use crate::config::AppConfig;
 use crate::fsm::FsmStatus;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,7 @@ pub struct AuthLoginSession {
     pub message: String,
     pub cookie: Option<String>,
     pub error: Option<String>,
+    #[serde(skip)]
     pub cancel_requested: bool,
 }
 
@@ -24,10 +24,15 @@ pub struct DownloadJob {
     pub job_id: String,
     pub status: FsmStatus,
     pub progress: f64,
+    pub current: usize,
     pub total: usize,
+    pub success_count: usize,
+    pub failed_count: usize,
     pub completed: usize,
     pub current_file: String,
     pub message: String,
+    pub saved_path: String,
+    pub label: String,
     pub error: Option<String>,
     pub saved_files: Vec<String>,
     #[serde(skip)]
@@ -82,13 +87,14 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub auth_sessions: Arc<RwLock<HashMap<String, AuthLoginSession>>>,
     pub download_jobs: Arc<RwLock<HashMap<String, DownloadJob>>>,
+    pub download_job_order: Arc<RwLock<Vec<String>>>,
     pub video_jobs: Arc<RwLock<HashMap<String, VideoJob>>>,
     pub video_batches: Arc<RwLock<HashMap<String, VideoBatchJob>>>,
     pub overlay_jobs: Arc<RwLock<HashMap<String, OverlayJob>>>,
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, _config: AppConfig) -> Self {
+    pub fn new(pool: SqlitePool, _config: crate::config::AppConfig) -> Self {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(std::time::Duration::from_secs(60))
@@ -101,6 +107,7 @@ impl AppState {
             http,
             auth_sessions: Arc::new(RwLock::new(HashMap::new())),
             download_jobs: Arc::new(RwLock::new(HashMap::new())),
+            download_job_order: Arc::new(RwLock::new(Vec::new())),
             video_jobs: Arc::new(RwLock::new(HashMap::new())),
             video_batches: Arc::new(RwLock::new(HashMap::new())),
             overlay_jobs: Arc::new(RwLock::new(HashMap::new())),
