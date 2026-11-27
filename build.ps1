@@ -146,11 +146,39 @@ if (-not $SkipFrontend) {
 }
 
 if (-not $SkipBackend) {
-    Write-Host "[Step 2/2] Compiling Rust Backend (--release)..." -ForegroundColor Cyan
+    Write-Host "[Step 2/2] Compiling Rust Backend (--release, Shared Cargo Target Cache)..." -ForegroundColor Cyan
     Push-Location $backendDir
     try {
+        $meta = & cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+        $localTargetDir = Join-Path $backendDir "target"
+        $cargoTargetDir = $meta.target_directory
+        if ([System.IO.Path]::GetFullPath($cargoTargetDir) -ieq [System.IO.Path]::GetFullPath($localTargetDir)) {
+            $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA "cargo-target"
+            $cargoTargetDir = $env:CARGO_TARGET_DIR
+        }
+
+        $pkg = $meta.packages | Select-Object -First 1
+        $pkgName = $pkg.name
+
+        if ($Clean) {
+            if ($pkgName) { & cargo clean -p $pkgName } else { & cargo clean }
+        }
+
         & cargo build --release
         if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed." }
+
+        $builtExe = Join-Path $cargoTargetDir "release\backend.exe"
+        if (-not (Test-Path $builtExe)) {
+            throw "Expected binary missing at $builtExe after build."
+        }
+        $localReleaseDir = Join-Path $localTargetDir "release"
+        if (-not (Test-Path $localReleaseDir)) {
+            New-Item -ItemType Directory -Path $localReleaseDir -Force | Out-Null
+        }
+        $localExe = Join-Path $localReleaseDir "backend.exe"
+        if ([System.IO.Path]::GetFullPath($builtExe) -ine [System.IO.Path]::GetFullPath($localExe)) {
+            Copy-Item -Path $builtExe -Destination $localExe -Force
+        }
     } finally {
         Pop-Location
     }
