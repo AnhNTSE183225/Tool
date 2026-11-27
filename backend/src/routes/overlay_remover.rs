@@ -1,7 +1,13 @@
 use crate::error::{AppError, AppResult};
 use crate::fsm::{transition_status, FsmStatus};
-use crate::routes::video_optimizer::run_ffprobe_json;
-use crate::services::pick_files_native;
+use crate::services::overlay_remover_calibration::{
+    encode_rgb_jpeg_b64, get_cached_calibration, put_cached_calibration, sample_video_calibration,
+};
+use crate::services::overlay_remover_service::{
+    process_rgb_frame, run_full_video_restore, FrameProcessParams,
+};
+use crate::services::video_optimizer_service::run_ffprobe_json;
+use crate::services::{open_in_explorer, pick_files_native};
 use crate::state::{AppState, OverlayJob};
 use axum::{
     body::Body,
@@ -15,7 +21,7 @@ use serde::Deserialize;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
@@ -31,7 +37,7 @@ pub struct DetectReq {
     pub num_samples: usize,
 }
 
-fn def_samples() -> usize { 40 }
+fn def_samples() -> usize { 35 }
 
 #[derive(Debug, Deserialize)]
 pub struct PreviewFrameReq {
@@ -44,7 +50,21 @@ pub struct PreviewFrameReq {
     #[serde(default = "def_one")]
     pub gain: f64,
     #[serde(default = "def_feather")]
-    pub feather: u32,
+    pub feather: usize,
+    #[serde(default = "def_true")]
+    pub knee_limiting: bool,
+    #[serde(default = "def_suppress")]
+    pub suppress_edges: f64,
+    #[serde(default = "def_med")]
+    pub denoise_chroma: String,
+    #[serde(default = "def_subtle")]
+    pub denoise_luma: String,
+    #[serde(default = "def_surface")]
+    pub ambient_model: String,
+    #[serde(default = "def_desat")]
+    pub desaturate: f64,
+    #[serde(default = "def_rad")]
+    pub inpaint_radius: usize,
     pub roi: Option<Vec<i64>>,
 }
 
@@ -58,6 +78,22 @@ pub struct ProcessVideoReq {
     pub alpha: f64,
     #[serde(default = "def_one")]
     pub gain: f64,
+    #[serde(default = "def_feather")]
+    pub feather: usize,
+    #[serde(default = "def_true")]
+    pub knee_limiting: bool,
+    #[serde(default = "def_suppress")]
+    pub suppress_edges: f64,
+    #[serde(default = "def_med")]
+    pub denoise_chroma: String,
+    #[serde(default = "def_subtle")]
+    pub denoise_luma: String,
+    #[serde(default = "def_surface")]
+    pub ambient_model: String,
+    #[serde(default = "def_desat")]
+    pub desaturate: f64,
+    #[serde(default = "def_rad")]
+    pub inpaint_radius: usize,
     #[serde(default = "def_crf")]
     pub crf: u32,
     #[serde(default = "def_preset")]
@@ -70,10 +106,22 @@ pub struct StreamQuery {
     pub path: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OpenFolderReq {
+    pub path: String,
+}
+
 fn def_mode() -> String { "alpha_unmix".to_string() }
 fn def_alpha() -> f64 { 0.65 }
 fn def_one() -> f64 { 1.0 }
-fn def_feather() -> u32 { 14 }
+fn def_feather() -> usize { 14 }
+fn def_true() -> bool { true }
+fn def_suppress() -> f64 { 0.70 }
+fn def_med() -> String { "medium".to_string() }
+fn def_subtle() -> String { "subtle".to_string() }
+fn def_surface() -> String { "surface".to_string() }
+fn def_desat() -> f64 { 0.75 }
+fn def_rad() -> usize { 3 }
 fn def_crf() -> u32 { 18 }
 fn def_preset() -> String { "fast".to_string() }
 
@@ -89,6 +137,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/overlay-remover/process-video", post(process_video))
         .route("/api/overlay-remover/job-status/{job_id}", get(job_status))
         .route("/api/overlay-remover/cancel-job/{job_id}", post(cancel_job))
+        .route("/api/overlay-remover/open-folder", post(open_folder_route))
+}
+
+fn to_roi_arr(roi: Option<&Vec<i64>>) -> Option<[i64; 4]> {
+    roi.filter(|r| r.len() == 4 && r[2] > 2 && r[3] > 2)
+        .map(|r| [r[0], r[1], r[2], r[3]])
 }
 
 async fn pick_videos() -> Json<serde_json::Value> {
@@ -102,8 +156,10 @@ async fn pick_videos() -> Json<serde_json::Value> {
     if paths.is_empty() {
         return Json(serde_json::json!({ "success": false, "files": [], "file_paths": [], "file_path": null }));
     }
+    let fname = StdPath::new(&paths[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
     Json(serde_json::json!({
         "success": true,
+        "filename": fname,
         "file_paths": paths,
         "file_path": paths[0],
     }))
@@ -132,48 +188,48 @@ async fn probe_video(Json(req): Json<ProbeReq>) -> AppResult<Json<serde_json::Va
 }
 
 async fn detect_settings(Json(req): Json<DetectReq>) -> AppResult<Json<serde_json::Value>> {
+    let p = StdPath::new(req.path.trim());
+    if !p.is_file() {
+        return Err(AppError::NotFound("Video file not found".to_string()));
+    }
+    let started = std::time::Instant::now();
     let info = run_ffprobe_json(&req.path).await?;
-    let w = info["width"].as_i64().unwrap_or(1080);
-    let h = info["height"].as_i64().unwrap_or(1920);
-    let _samples = req.num_samples;
+    let w = info["width"].as_u64().unwrap_or(720) as usize;
+    let h = info["height"].as_u64().unwrap_or(1280) as usize;
+    let dur = info["duration_seconds"].as_f64().unwrap_or(5.0);
 
-    // Default heuristic ROI covering bottom-right / center-bottom watermark band
-    let roi_w = (w as f64 * 0.28).round() as i64;
-    let roi_h = (h as f64 * 0.12).round() as i64;
-    let roi_x = (w - roi_w - 24).max(0);
-    let roi_y = (h - roi_h - 24).max(0);
+    let key = p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
+    let (calib, summary) = sample_video_calibration(p, w, h, dur, req.num_samples).await?;
+    put_cached_calibration(key, calib);
 
-    Ok(Json(serde_json::json!({
-        "mode": "alpha_unmix",
-        "roi": [roi_x, roi_y, roi_w, roi_h],
-        "alpha": 0.65,
-        "gain": 1.0,
-        "feather": 14,
-        "knee_limiting": true,
-        "suppress_edges": 0.70,
-        "denoise_chroma": "medium",
-        "denoise_luma": "subtle",
-        "ambient_model": "surface",
-        "elapsed_sec": 0.05,
-    })))
+    let elapsed = (started.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+    let mut val = serde_json::to_value(summary).unwrap();
+    val["elapsed_sec"] = serde_json::json!(elapsed);
+    Ok(Json(val))
 }
 
 async fn list_examples() -> Json<serde_json::Value> {
-    let sample_dir = StdPath::new(r"D:\real\Unknown\OverlayUnedited");
+    let dirs = [r"D:\OverlayUnedited", r"D:\real\Unknown\OverlayUnedited"];
     let mut examples = Vec::new();
-    if sample_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(sample_dir) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("mp4") {
-                    let sz = std::fs::metadata(&p).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
-                    examples.push(serde_json::json!({
-                        "name": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                        "path": p.to_string_lossy().to_string(),
-                        "size_mb": (sz * 100.0).round() / 100.0,
-                        "is_example": true,
-                    }));
+    for dir_str in dirs {
+        let sample_dir = StdPath::new(dir_str);
+        if sample_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(sample_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("mp4")).unwrap_or(false) {
+                        let sz = std::fs::metadata(&p).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+                        examples.push(serde_json::json!({
+                            "name": p.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            "path": p.to_string_lossy().to_string(),
+                            "size_mb": (sz * 100.0).round() / 100.0,
+                            "is_example": true,
+                        }));
+                    }
                 }
+            }
+            if !examples.is_empty() {
+                break;
             }
         }
     }
@@ -204,120 +260,95 @@ async fn stream_video(
             if start <= end && start < file_size {
                 let len = end - start + 1;
                 file.seek(std::io::SeekFrom::Start(start)).await?;
-                let stream = ReaderStream::new(file.take(len));
                 return Ok(Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, mime)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::CONTENT_LENGTH, len.to_string())
                     .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
-                    .body(Body::from_stream(stream))
+                    .body(Body::from_stream(ReaderStream::new(file.take(len))))
                     .unwrap());
             }
         }
     }
 
-    let stream = ReaderStream::new(file);
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, file_size.to_string())
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(ReaderStream::new(file)))
         .unwrap())
 }
 
 async fn preview_frame(Json(req): Json<PreviewFrameReq>) -> AppResult<Json<serde_json::Value>> {
-    let p = StdPath::new(&req.path);
+    let t0 = std::time::Instant::now();
+    let p = StdPath::new(req.path.trim());
     if !p.is_file() {
         return Err(AppError::NotFound("Video file not found".to_string()));
     }
-    let ts_sec = (req.timestamp_ms / 1000.0).max(0.0);
+    let key = p.canonicalize().unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
+    let calib = if let Some(c) = get_cached_calibration(&key) {
+        c
+    } else {
+        let info = run_ffprobe_json(&req.path).await?;
+        let w = info["width"].as_u64().unwrap_or(720) as usize;
+        let h = info["height"].as_u64().unwrap_or(1280) as usize;
+        let dur = info["duration_seconds"].as_f64().unwrap_or(5.0);
+        let (c, _) = sample_video_calibration(p, w, h, dur, 24).await?;
+        put_cached_calibration(key, c.clone());
+        c
+    };
 
-    let orig_out = Command::new("ffmpeg")
+    let ts_sec = (req.timestamp_ms / 1000.0).max(0.0);
+    let raw_out = Command::new("ffmpeg")
         .args([
             "-y",
-            "-ss",
-            &format!("{ts_sec:.3}"),
-            "-i",
-            &req.path,
-            "-vframes",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
+            "-ss", &format!("{ts_sec:.3}"),
+            "-i", &req.path,
+            "-vframes", "1",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
             "pipe:1",
         ])
         .output()
         .await?;
 
-    if !orig_out.status.success() || orig_out.stdout.is_empty() {
+    let expected = calib.width * calib.height * 3;
+    if !raw_out.status.success() || raw_out.stdout.len() < expected {
         return Err(AppError::BadRequest("Failed to extract preview frame".to_string()));
     }
 
-    let cleaned_bytes = if let Some(roi) = &req.roi {
-        if roi.len() == 4 && roi[2] > 2 && roi[3] > 2 {
-            let vf = format!("delogo=x={}:y={}:w={}:h={}:show=0", roi[0].max(1), roi[1].max(1), roi[2], roi[3]);
-            let clean_out = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-ss",
-                    &format!("{ts_sec:.3}"),
-                    "-i",
-                    &req.path,
-                    "-vframes",
-                    "1",
-                    "-vf",
-                    &vf,
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "pipe:1",
-                ])
-                .output()
-                .await?;
-            if clean_out.status.success() && !clean_out.stdout.is_empty() {
-                clean_out.stdout
-            } else {
-                orig_out.stdout.clone()
-            }
-        } else {
-            orig_out.stdout.clone()
-        }
-    } else {
-        orig_out.stdout.clone()
+    let orig_rgb = &raw_out.stdout[..expected];
+    let params = FrameProcessParams {
+        mode: req.mode.clone(),
+        alpha: req.alpha,
+        gain: req.gain,
+        feather: req.feather,
+        knee_limiting: req.knee_limiting,
+        suppress_edges: req.suppress_edges,
+        denoise_chroma: req.denoise_chroma.clone(),
+        denoise_luma: req.denoise_luma.clone(),
+        ambient_model: req.ambient_model.clone(),
+        desaturate: req.desaturate,
+        inpaint_radius: req.inpaint_radius,
+        roi: to_roi_arr(req.roi.as_ref()),
     };
-
-    let b64_orig = base64_encode(&orig_out.stdout);
-    let b64_clean = base64_encode(&cleaned_bytes);
+    let clean_rgb = process_rgb_frame(orig_rgb, &calib, &params);
+    let orig_uri = encode_rgb_jpeg_b64(orig_rgb, calib.width, calib.height, 85)?;
+    let clean_uri = encode_rgb_jpeg_b64(&clean_rgb, calib.width, calib.height, 85)?;
+    let latency_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
 
     Ok(Json(serde_json::json!({
-        "original": format!("data:image/jpeg;base64,{b64_orig}"),
-        "cleaned": format!("data:image/jpeg;base64,{b64_clean}"),
+        "original": orig_uri,
+        "cleaned": clean_uri,
+        "original_image": orig_uri,
+        "preview_image": clean_uri,
         "timestamp_ms": req.timestamp_ms,
-        "mode": req.mode,
-        "alpha": req.alpha,
-        "gain": req.gain,
-        "feather": req.feather,
+        "latency_ms": latency_ms,
+        "width": calib.width,
+        "height": calib.height,
     })))
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(CHARS[((n >> 18) & 63) as usize] as char);
-        out.push(CHARS[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { CHARS[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { CHARS[(n & 63) as usize] as char } else { '=' });
-    }
-    out
 }
 
 async fn process_video(
@@ -338,16 +369,22 @@ async fn process_video(
     };
 
     let probe = run_ffprobe_json(&req.path).await?;
-    let total_dur = probe["duration_seconds"].as_f64().unwrap_or(1.0).max(0.1);
+    let w = probe["width"].as_u64().unwrap_or(720) as usize;
+    let h = probe["height"].as_u64().unwrap_or(1280) as usize;
+    let dur = probe["duration_seconds"].as_f64().unwrap_or(1.0).max(0.1);
+    let fps = probe["fps"].as_f64().unwrap_or(30.0);
+    let total_frames = (dur * fps).round().max(1.0) as u64;
+
+    let key = input.canonicalize().unwrap_or_else(|_| input.clone()).to_string_lossy().to_string();
+    let calib = if let Some(c) = get_cached_calibration(&key) {
+        c
+    } else {
+        let (c, _) = sample_video_calibration(&input, w, h, dur, 24).await?;
+        put_cached_calibration(key, c.clone());
+        c
+    };
 
     let job_id = uuid::Uuid::new_v4().to_string()[..8].to_string();
-    tracing::info!(
-        job_id = %job_id,
-        mode = %req.mode,
-        alpha = req.alpha,
-        gain = req.gain,
-        "Starting overlay removal job"
-    );
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut job = OverlayJob {
@@ -366,84 +403,58 @@ async fn process_video(
     let st = state.clone();
     let jid = job_id.clone();
     let out_str = out_path.to_string_lossy().to_string();
+    let in_str = req.path.clone();
+    let preset = req.preset.clone();
+    let crf = req.crf;
+    let params = FrameProcessParams {
+        mode: req.mode,
+        alpha: req.alpha,
+        gain: req.gain,
+        feather: req.feather,
+        knee_limiting: req.knee_limiting,
+        suppress_edges: req.suppress_edges,
+        denoise_chroma: req.denoise_chroma,
+        denoise_luma: req.denoise_luma,
+        ambient_model: req.ambient_model,
+        desaturate: req.desaturate,
+        inpaint_radius: req.inpaint_radius,
+        roi: to_roi_arr(req.roi.as_ref()),
+    };
 
     tokio::spawn(async move {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-y", "-i", &req.path]);
-        if let Some(roi) = &req.roi {
-            if roi.len() == 4 && roi[2] > 2 && roi[3] > 2 {
-                let vf = format!("delogo=x={}:y={}:w={}:h={}:show=0", roi[0].max(1), roi[1].max(1), roi[2], roi[3]);
-                cmd.args(["-vf", &vf]);
-            }
-        }
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            &req.preset,
-            "-crf",
-            &req.crf.to_string(),
-            "-c:a",
-            "copy",
-            "-progress",
-            "pipe:1",
-            "-nostats",
+        let res = run_full_video_restore(
+            &in_str,
             &out_str,
-        ]);
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::inherit());
-
-        match cmd.spawn() {
-            Ok(mut child) => {
-                if let Some(stdout) = child.stdout.take() {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if cancel.load(Ordering::Relaxed) {
-                            let _ = child.kill().await;
-                            if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                                transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Idle, "Cancelled");
-                                j.message = "Cancelled".to_string();
-                            }
-                            return;
-                        }
-                        if let Some(us_str) = line.strip_prefix("out_time_us=") {
-                            if let Ok(us) = us_str.trim().parse::<f64>() {
-                                let pct = ((us / 1_000_000.0) / total_dur * 100.0).clamp(0.0, 99.0);
-                                if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                                    j.progress = pct;
-                                    j.message = format!("Processing... {pct:.0}%");
-                                }
-                            }
-                        }
-                    }
-                }
-                match child.wait().await {
-                    Ok(s) if s.success() => {
-                        if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                            transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Idle, "Completed");
-                            j.progress = 100.0;
-                            j.message = "Completed".to_string();
-                        }
-                    }
-                    Ok(s) => {
-                        if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                            let err = format!("ffmpeg exited with {s}");
-                            transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Error, &err);
-                            j.error = Some(err);
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                            transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Error, &e.to_string());
-                            j.error = Some(e.to_string());
-                        }
-                    }
-                }
-            }
-            Err(e) => {
+            fps,
+            total_frames,
+            calib,
+            params,
+            crf,
+            &preset,
+            cancel.clone(),
+            |pct| {
                 if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
-                    transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Error, &e.to_string());
-                    j.error = Some(e.to_string());
+                    j.progress = pct;
+                    j.message = format!("Processing... {pct:.0}%");
+                }
+            },
+        )
+        .await;
+
+        if let Some(j) = st.overlay_jobs.write().get_mut(&jid) {
+            match res {
+                Ok(_) => {
+                    transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Idle, "Completed");
+                    j.progress = 100.0;
+                    j.message = "Completed".to_string();
+                }
+                Err(e) if cancel.load(Ordering::Relaxed) => {
+                    transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Idle, "Cancelled");
+                    j.message = e;
+                }
+                Err(e) => {
+                    transition_status(&format!("overlay:{jid}"), &mut j.status, FsmStatus::Error, &e);
+                    j.error = Some(e);
                 }
             }
         }
@@ -457,13 +468,7 @@ async fn process_video(
 }
 
 async fn job_status(State(state): State<AppState>, Path(job_id): Path<String>) -> AppResult<Json<OverlayJob>> {
-    state
-        .overlay_jobs
-        .read()
-        .get(&job_id)
-        .cloned()
-        .map(Json)
-        .ok_or_else(|| AppError::NotFound("Job not found".to_string()))
+    state.overlay_jobs.read().get(&job_id).cloned().map(Json).ok_or_else(|| AppError::NotFound("Job not found".to_string()))
 }
 
 async fn cancel_job(State(state): State<AppState>, Path(job_id): Path<String>) -> Json<serde_json::Value> {
@@ -472,4 +477,9 @@ async fn cancel_job(State(state): State<AppState>, Path(job_id): Path<String>) -
         return Json(serde_json::json!({ "success": true }));
     }
     Json(serde_json::json!({ "success": false }))
+}
+
+async fn open_folder_route(Json(req): Json<OpenFolderReq>) -> AppResult<Json<serde_json::Value>> {
+    open_in_explorer(StdPath::new(req.path.trim()), true)?;
+    Ok(Json(serde_json::json!({ "success": true })))
 }

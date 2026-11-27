@@ -1,6 +1,12 @@
 use crate::error::{AppError, AppResult};
 use crate::fsm::{transition_status, FsmStatus};
 use crate::repositories::{CookiesRepo, DownloadsRepo, SettingsRepo};
+use crate::routes::auth::invalidate_providers_cache;
+use crate::services::pixiv_service::{
+    build_pixiv_display_title, collect_series_ids, collect_user_ids, fetch_pixiv_json,
+    parse_pixiv_target,
+};
+pub use crate::services::pixiv_service::parse_pixiv_cookie;
 use crate::services::{sanitize_filename, unique_file_path};
 use crate::state::{AppState, DownloadJob};
 use axum::{
@@ -11,7 +17,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use regex::Regex;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -48,7 +53,8 @@ async fn pixiv_status(State(state): State<AppState>) -> AppResult<Json<serde_jso
     let dl_dir = SettingsRepo::get_download_dir(&state.pool).await.0;
     Ok(Json(serde_json::json!({
         "has_cookie": has_cookie,
-        "download_dir": dl_dir.to_string_lossy().to_string(),
+        "download_dir": dl_dir.join("pixiv").to_string_lossy().to_string(),
+        "base_download_dir": dl_dir.to_string_lossy().to_string(),
     })))
 }
 
@@ -71,24 +77,36 @@ async fn save_pixiv_cookie(
     State(state): State<AppState>,
     Json(req): Json<CookieRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.cookie.trim().is_empty() {
+    let parsed = parse_pixiv_cookie(&req.cookie);
+    if parsed.is_empty() {
         return Err(AppError::BadRequest("Cookie cannot be empty".to_string()));
     }
-    CookiesRepo::set(&state.pool, "pixiv", req.cookie.trim(), "valid").await?;
-    Ok(Json(serde_json::json!({ "success": true })))
+    CookiesRepo::set(&state.pool, "pixiv", &parsed, "valid").await?;
+    invalidate_providers_cache();
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "has_cookie": true,
+        "message": "Cookie saved successfully.",
+    })))
 }
 
 async fn proxy_pixiv(
     State(state): State<AppState>,
     Query(q): Query<ProxyQuery>,
 ) -> AppResult<Response> {
-    let resp = state
-        .http
-        .get(&q.url)
-        .header("Referer", "https://www.pixiv.net/")
-        .send()
-        .await
-        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    let parsed = reqwest::Url::parse(&q.url)
+        .map_err(|_| AppError::BadRequest("Invalid URL".to_string()))?;
+    let host = parsed.host_str().unwrap_or("");
+    if !host.contains("pximg.net") && !host.contains("pixiv.net") {
+        return Err(AppError::BadRequest("Invalid proxy domain".to_string()));
+    }
+
+    let cookie = CookiesRepo::get(&state.pool, "pixiv").await.ok().flatten().unwrap_or_default();
+    let mut req = state.http.get(&q.url).header("Referer", "https://www.pixiv.net/");
+    if !cookie.is_empty() {
+        req = req.header("Cookie", cookie);
+    }
+    let resp = req.send().await.map_err(|e| AppError::Upstream(e.to_string()))?;
     let ct = resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -104,108 +122,38 @@ async fn proxy_pixiv(
         .unwrap())
 }
 
-pub fn parse_pixiv_target(url: &str) -> Option<(&'static str, String)> {
-    let trimmed = url.trim();
-    if trimmed.chars().all(|c| c.is_ascii_digit()) && !trimmed.is_empty() {
-        return Some(("illust", trimmed.to_string()));
-    }
-    let series_re = Regex::new(r"pixiv\.net/(?:en/)?user/\d+/series/(\d+)").unwrap();
-    if let Some(c) = series_re.captures(trimmed) {
-        return Some(("series", c[1].to_string()));
-    }
-    let illust_re = Regex::new(r"pixiv\.net/(?:en/)?artworks/(\d+)").unwrap();
-    if let Some(c) = illust_re.captures(trimmed) {
-        return Some(("illust", c[1].to_string()));
-    }
-    None
-}
-
-async fn fetch_pixiv_json(state: &AppState, url: &str) -> Result<serde_json::Value, String> {
-    let cookie = CookiesRepo::get(&state.pool, "pixiv").await.ok().flatten().unwrap_or_default();
-    let mut req = state.http.get(url).header("Referer", "https://www.pixiv.net/");
-    if !cookie.is_empty() {
-        req = req.header("Cookie", cookie);
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    resp.json::<serde_json::Value>().await.map_err(|e| e.to_string())
-}
-
-fn build_pixiv_display_title(body: &serde_json::Value, target_id: &str) -> (String, String) {
-    let raw_title = body["title"].as_str().unwrap_or("").trim();
-    let series_nav = &body["seriesNavData"];
-    let series_title = series_nav["title"].as_str().unwrap_or("").trim();
-    let series_order = series_nav["order"].as_u64();
-
-    let display = if !series_title.is_empty() {
-        let ord = series_order.map(|o| format!(" #{o:02}")).unwrap_or_default();
-        if raw_title.is_empty() || raw_title.eq_ignore_ascii_case(series_title) {
-            format!("{series_title}{ord}")
-        } else {
-            format!("{series_title}{ord} - {raw_title}")
-        }
-    } else if !raw_title.is_empty() {
-        raw_title.to_string()
-    } else {
-        format!("Artwork #{target_id}")
-    };
-
-    let folder = sanitize_filename(&display);
-    (display, folder)
-}
-
 pub async fn inspect_pixiv_unified(state: &AppState, url: &str) -> Result<Vec<serde_json::Value>, String> {
     let (target_type, target_id) =
         parse_pixiv_target(url).ok_or_else(|| "Invalid Pixiv URL or ID".to_string())?;
 
-    let mut illust_ids = Vec::new();
-    if target_type == "series" {
-        let s_data = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/series/{target_id}?p=1")).await?;
-        if s_data["error"].as_bool().unwrap_or(false) {
-            return Err(s_data["message"].as_str().unwrap_or("Series not found").to_string());
+    let illust_ids = match target_type {
+        "series" => {
+            let (_, _, _, works) = collect_series_ids(state, &target_id).await?;
+            works.into_iter().filter_map(|w| w["id"].as_str().map(str::to_string)).collect()
         }
-        if let Some(arr) = s_data["body"]["page"]["series"].as_array() {
-            for entry in arr {
-                if let Some(wid) = entry["workId"].as_str().or_else(|| entry["workId"].as_u64().map(|_| "")) {
-                    if !wid.is_empty() {
-                        illust_ids.push(wid.to_string());
-                    } else if let Some(n) = entry["workId"].as_u64() {
-                        illust_ids.push(n.to_string());
-                    }
-                }
-            }
+        "user" => {
+            let (_, _, uids) = collect_user_ids(state, &target_id).await?;
+            uids.into_iter().take(48).collect()
         }
-    } else {
-        illust_ids.push(target_id);
-    }
+        _ => vec![target_id],
+    };
 
     let mut items = Vec::new();
     for wid in illust_ids {
-        let info = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{wid}")).await?;
-        if info["error"].as_bool().unwrap_or(false) {
-            continue;
-        }
+        let Ok(info) = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{wid}")).await else { continue; };
+        if info["error"].as_bool().unwrap_or(false) { continue; }
         let body = &info["body"];
         let (title, pixiv_folder) = build_pixiv_display_title(body, &wid);
-        let author = body["userName"]
-            .as_str()
-            .or_else(|| body["userAccount"].as_str())
-            .unwrap_or("Unknown");
-
+        let author = body["userName"].as_str().or_else(|| body["userAccount"].as_str()).unwrap_or("Unknown");
         let pages = fetch_pixiv_json(state, &format!("https://www.pixiv.net/ajax/illust/{wid}/pages")).await?;
         let page_list = pages["body"].as_array().cloned().unwrap_or_default();
         let total_pages = page_list.len().max(1);
 
         for (idx, p) in page_list.iter().enumerate() {
             let orig = p["urls"]["original"].as_str().unwrap_or("");
-            let thumb = p["urls"]["small"]
-                .as_str()
-                .or_else(|| p["urls"]["regular"].as_str())
-                .unwrap_or(orig);
-            if orig.is_empty() {
-                continue;
-            }
+            if orig.is_empty() { continue; }
+            let thumb = p["urls"]["small"].as_str().or_else(|| p["urls"]["regular"].as_str()).unwrap_or(orig);
             let ext = orig.rsplit('.').next().unwrap_or("jpg");
-            let enc_thumb = urlencoding::encode(thumb);
             items.push(serde_json::json!({
                 "id": format!("pixiv_{wid}_{idx}"),
                 "platform": "pixiv",
@@ -216,7 +164,7 @@ pub async fn inspect_pixiv_unified(state: &AppState, url: &str) -> Result<Vec<se
                 "post_folder_name": pixiv_folder,
                 "type": "photo",
                 "url": orig,
-                "preview_url": format!("/api/pixiv/proxy?url={enc_thumb}"),
+                "preview_url": format!("/api/pixiv/proxy?url={}", urlencoding::encode(thumb)),
                 "filename": format!("{wid}_p{idx:02}.{ext}"),
                 "total_media_in_post": total_pages,
                 "variants": [],
@@ -235,40 +183,23 @@ async fn inspect_pixiv(
     Json(req): Json<TargetRequest>,
 ) -> Json<serde_json::Value> {
     let Some((target_type, target_id)) = parse_pixiv_target(&req.url) else {
-        return Json(serde_json::json!({
-            "success": false,
-            "error": "Invalid Pixiv URL or ID format."
-        }));
+        return Json(serde_json::json!({ "success": false, "error": "Invalid Pixiv URL or ID format." }));
     };
 
-    if target_type == "illust" {
-        match fetch_pixiv_json(&state, &format!("https://www.pixiv.net/ajax/illust/{target_id}")).await {
-            Ok(data) => {
-                if data["error"].as_bool().unwrap_or(false) {
-                    return Json(serde_json::json!({
-                        "success": false,
-                        "error": data["message"].as_str().unwrap_or("Artwork not found")
-                    }));
-                }
+    match target_type {
+        "illust" => match fetch_pixiv_json(&state, &format!("https://www.pixiv.net/ajax/illust/{target_id}")).await {
+            Ok(data) if !data["error"].as_bool().unwrap_or(false) => {
                 let body = &data["body"];
-                let pages = fetch_pixiv_json(&state, &format!("https://www.pixiv.net/ajax/illust/{target_id}/pages"))
-                    .await
-                    .ok();
+                let pages = fetch_pixiv_json(&state, &format!("https://www.pixiv.net/ajax/illust/{target_id}/pages")).await.ok();
                 let previews: Vec<String> = pages
                     .as_ref()
                     .and_then(|p| p["body"].as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|p| {
-                                p["urls"]["small"]
-                                    .as_str()
-                                    .or_else(|| p["urls"]["regular"].as_str())
-                                    .map(str::to_string)
-                            })
+                            .filter_map(|p| p["urls"]["small"].as_str().or_else(|| p["urls"]["regular"].as_str()).map(str::to_string))
                             .collect()
                     })
                     .unwrap_or_default();
-
                 Json(serde_json::json!({
                     "success": true,
                     "type": "illust",
@@ -281,33 +212,59 @@ async fn inspect_pixiv(
                     "input_url": req.url,
                 }))
             }
+            Ok(data) => Json(serde_json::json!({ "success": false, "error": data["message"].as_str().unwrap_or("Artwork not found") })),
             Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
-        }
-    } else {
-        match fetch_pixiv_json(&state, &format!("https://www.pixiv.net/ajax/series/{target_id}?p=1")).await {
-            Ok(data) => {
-                if data["error"].as_bool().unwrap_or(false) {
-                    return Json(serde_json::json!({
-                        "success": false,
-                        "error": data["message"].as_str().unwrap_or("Series not found")
-                    }));
+        },
+        "series" => match collect_series_ids(&state, &target_id).await {
+            Ok((title, author, total, works)) => Json(serde_json::json!({
+                "success": true,
+                "type": "series",
+                "id": target_id,
+                "title": title,
+                "author": author,
+                "total": total,
+                "is_r18": works.iter().any(|w| w["is_r18"].as_bool().unwrap_or(false)),
+                "works": works,
+                "input_url": req.url,
+            })),
+            Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+        },
+        _ => match collect_user_ids(&state, &target_id).await {
+            Ok((author, avatar, unique_ids)) => {
+                let sample: Vec<&String> = unique_ids.iter().take(24).collect();
+                let mut previews = Vec::new();
+                let mut is_r18 = false;
+                if !sample.is_empty() {
+                    let qs = sample
+                        .iter()
+                        .map(|id| format!("ids%5B%5D={}", urlencoding::encode(id)))
+                        .collect::<Vec<_>>()
+                        .join("&");
+                    let batch_url = format!("https://www.pixiv.net/ajax/user/{target_id}/profile/illusts?{qs}&work_category=illustManga&is_first_page=1");
+                    if let Ok(b_data) = fetch_pixiv_json(&state, &batch_url).await {
+                        let works_dict = &b_data["body"]["works"];
+                        for wid in &sample {
+                            let w = &works_dict[wid.as_str()];
+                            if let Some(u) = w["url"].as_str() { previews.push(u.to_string()); }
+                            if w["xRestrict"].as_u64().unwrap_or(0) > 0 { is_r18 = true; }
+                        }
+                    }
                 }
-                let body = &data["body"];
-                let title = body["extraData"]["meta"]["title"]
-                    .as_str()
-                    .unwrap_or("Pixiv Series");
-                let works = body["page"]["series"].as_array().cloned().unwrap_or_default();
                 Json(serde_json::json!({
                     "success": true,
-                    "type": "series",
+                    "type": "user",
                     "id": target_id,
-                    "title": title,
-                    "works": works,
+                    "title": format!("{author}'s Artworks"),
+                    "author": author,
+                    "user_avatar": avatar,
+                    "total": unique_ids.len(),
+                    "is_r18": is_r18,
+                    "previews": previews,
                     "input_url": req.url,
                 }))
             }
             Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
-        }
+        },
     }
 }
 
@@ -315,20 +272,17 @@ async fn download_pixiv(
     State(state): State<AppState>,
     Json(req): Json<TargetRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let items = inspect_pixiv_unified(&state, &req.url)
-        .await
-        .map_err(AppError::BadRequest)?;
+    let items = inspect_pixiv_unified(&state, &req.url).await.map_err(AppError::BadRequest)?;
     let base_dir = match req.custom_dir {
         Some(d) if !d.trim().is_empty() => std::path::PathBuf::from(d.trim()),
         _ => SettingsRepo::get_download_dir(&state.pool).await.0,
     };
 
-    let job_id = "pixiv".to_string();
     let cancel = Arc::new(AtomicBool::new(false));
     let total = items.len();
     {
         let mut job = DownloadJob {
-            job_id: job_id.clone(),
+            job_id: "pixiv".to_string(),
             status: FsmStatus::Idle,
             progress: 0.0,
             current: 0,
@@ -345,16 +299,15 @@ async fn download_pixiv(
             cancel_flag: cancel.clone(),
         };
         transition_status("download:pixiv", &mut job.status, FsmStatus::Active, "Pixiv download started");
-        state.download_jobs.write().insert(job_id.clone(), job);
+        state.download_jobs.write().insert("pixiv".to_string(), job);
     }
 
     let st = state.clone();
     tokio::spawn(async move {
+        let cookie = CookiesRepo::get(&st.pool, "pixiv").await.ok().flatten().unwrap_or_default();
         let mut saved = Vec::new();
         for (idx, item) in items.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
+            if cancel.load(Ordering::Relaxed) { break; }
             let url = item["url"].as_str().unwrap_or("");
             let author = sanitize_filename(item["author_name"].as_str().unwrap_or("pixiv"));
             let fname = sanitize_filename(item["filename"].as_str().unwrap_or("image.jpg"));
@@ -362,33 +315,25 @@ async fn download_pixiv(
             let _ = std::fs::create_dir_all(&dir);
             let dest = unique_file_path(&dir, &fname);
 
-            if let Ok(resp) = st
-                .http
-                .get(url)
-                .header("Referer", "https://www.pixiv.net/")
-                .send()
-                .await
-            {
-                if let Ok(bytes) = resp.bytes().await {
-                    if tokio::fs::write(&dest, &bytes).await.is_ok() {
-                        let dest_str = dest.to_string_lossy().to_string();
-                        let _ = DownloadsRepo::record(
-                            &st.pool,
-                            "pixiv",
-                            &author,
-                            url,
-                            item["title"].as_str().unwrap_or(""),
-                            &dest_str,
-                            bytes.len() as i64,
-                            "completed",
-                        )
-                        .await;
-                        saved.push(dest_str);
+            let mut req_b = st.http.get(url).header("Referer", "https://www.pixiv.net/");
+            if !cookie.is_empty() {
+                req_b = req_b.header("Cookie", &cookie);
+            }
+            if let Ok(resp) = req_b.send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if tokio::fs::write(&dest, &bytes).await.is_ok() {
+                            let dest_str = dest.to_string_lossy().to_string();
+                            let _ = DownloadsRepo::record(&st.pool, "pixiv", &author, url, item["title"].as_str().unwrap_or(""), &dest_str, bytes.len() as i64, "completed").await;
+                            saved.push(dest_str);
+                        }
                     }
                 }
             }
             if let Some(j) = st.download_jobs.write().get_mut("pixiv") {
+                j.current = idx + 1;
                 j.completed = idx + 1;
+                j.success_count = saved.len();
                 j.progress = ((idx + 1) as f64 / total.max(1) as f64) * 100.0;
                 j.current_file = fname;
                 j.saved_files = saved.clone();

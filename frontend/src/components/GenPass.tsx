@@ -1,4 +1,4 @@
-import { createSignal, Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import { apiPost } from "../api/client";
 import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
@@ -6,12 +6,12 @@ import { CustomSwitch } from "./ui/CustomSwitch";
 import { Check, Copy, KeyRound, RefreshCw } from "lucide-solid";
 
 export function GenPass() {
-  const [length, setLength] = createSignal(16);
+  const [length, setLength] = createSignal(8);
   const [allowNumbers, setAllowNumbers] = createSignal(true);
   const [allowLower, setAllowLower] = createSignal(true);
   const [allowUpper, setAllowUpper] = createSignal(true);
   const [allowSymbols, setAllowSymbols] = createSignal(true);
-  const [symbols, setSymbols] = createSignal("!@#$%^&*");
+  const [symbols, setSymbols] = createSignal("!@#");
   const [excludeSimilar, setExcludeSimilar] = createSignal(true);
   const [excludeSequential, setExcludeSequential] = createSignal(true);
   const [excludeRepeated, setExcludeRepeated] = createSignal(true);
@@ -21,38 +21,57 @@ export function GenPass() {
   const genFsm = createEntityFsm<null>("genpass:generate", null, "idle");
   const copyFsm = createEntityFsm<null>("genpass:copy", null, "idle");
 
+  let requestSeq = 0;
   const generate = async () => {
+    const seq = ++requestSeq;
+    const payload = {
+      length: length(),
+      allow_numbers: allowNumbers(),
+      allow_lower: allowLower(),
+      allow_upper: allowUpper(),
+      allow_symbols: allowSymbols(),
+      symbols: symbols(),
+      exclude_similar: excludeSimilar(),
+      exclude_sequential: excludeSequential(),
+      exclude_repeated: excludeRepeated(),
+      start_with_letter: startWithLetter(),
+    };
     genFsm.transitionTo("loading", "Generating password");
     try {
       const res = await apiPost<{ success: boolean; password?: string; error?: string }>(
         "/api/genpass/generate",
-        {
-          length: length(),
-          allow_numbers: allowNumbers(),
-          allow_lower: allowLower(),
-          allow_upper: allowUpper(),
-          allow_symbols: allowSymbols(),
-          symbols: symbols(),
-          exclude_similar: excludeSimilar(),
-          exclude_sequential: excludeSequential(),
-          exclude_repeated: excludeRepeated(),
-          start_with_letter: startWithLetter(),
-        }
+        payload
       );
+      if (seq !== requestSeq) return;
       if (res.success && res.password) {
         setPassword(res.password);
         copyFsm.transitionTo("idle", "New password generated");
         genFsm.transitionTo("idle", "Password generated");
       } else {
         const msg = res.error || "Failed to generate password";
+        setPassword(msg);
         genFsm.transitionTo("error", msg, null, msg);
-        toast.error(msg);
       }
     } catch (e: any) {
+      if (seq !== requestSeq) return;
       genFsm.transitionTo("error", e.message, null, e.message);
       toast.error(e.message);
     }
   };
+
+  createEffect(() => {
+    length();
+    allowNumbers();
+    allowLower();
+    allowUpper();
+    allowSymbols();
+    symbols();
+    excludeSimilar();
+    excludeSequential();
+    excludeRepeated();
+    startWithLetter();
+    void generate();
+  });
 
   const copyPwd = async () => {
     if (!password()) return;
@@ -110,7 +129,7 @@ export function GenPass() {
           </div>
           <input
             type="range"
-            min="6"
+            min="4"
             max="64"
             value={length()}
             onInput={(e) => setLength(Number(e.currentTarget.value))}

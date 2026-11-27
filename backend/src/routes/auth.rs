@@ -172,32 +172,56 @@ async fn validate_inkbunny(state: &AppState) -> serde_json::Value {
             "provider": "inkbunny",
             "name": "Inkbunny",
             "status": FsmStatus::Disconnected,
+            "is_logged_in": false,
+            "username": null,
             "message": "Not logged in (Adult submissions blocked)",
         });
     };
     match state
         .http
-        .get("https://inkbunny.net/account.php")
+        .get("https://inkbunny.net/index.php")
+        .header("Referer", "https://inkbunny.net/")
         .header("Cookie", &cookie)
         .timeout(Duration::from_secs(8))
         .send()
         .await
     {
         Ok(resp) => {
+            if resp.status().as_u16() == 429 && cookie.contains("PHPSESSID") {
+                return serde_json::json!({
+                    "provider": "inkbunny",
+                    "name": "Inkbunny",
+                    "status": FsmStatus::Active,
+                    "is_logged_in": true,
+                    "username": "Member",
+                    "message": "Logged in (Rate limit cooldown, media active)",
+                });
+            }
             let text = resp.text().await.unwrap_or_default();
-            let lower = text.to_lowercase();
-            let logged_in = lower.contains("logout") || lower.contains("my account");
+            let logged_in = text.contains("menu-logout") || text.contains("logout_process.php") || text.contains("menu-account");
+            let uname = if logged_in {
+                regex::Regex::new(r#"(?i)href=['"]/([a-zA-Z0-9_-]+)['"]>Userpage</a>"#)
+                    .ok()
+                    .and_then(|re| re.captures(&text))
+                    .map(|c| c[1].to_string())
+                    .unwrap_or_else(|| "Member".to_string())
+            } else {
+                String::new()
+            };
             serde_json::json!({
                 "provider": "inkbunny",
                 "name": "Inkbunny",
                 "status": if logged_in { FsmStatus::Active } else { FsmStatus::Disconnected },
-                "message": if logged_in { "Logged in (Full gallery access)" } else { "Session expired / Logged out" },
+                "is_logged_in": logged_in,
+                "username": if logged_in { serde_json::json!(uname) } else { serde_json::Value::Null },
+                "message": if logged_in { format!("Logged in as {uname} (Restricted media unlocked)") } else { "Session expired / Logged out".to_string() },
             })
         }
         Err(_) => serde_json::json!({
             "provider": "inkbunny",
             "name": "Inkbunny",
             "status": FsmStatus::Active,
+            "is_logged_in": true,
             "message": "Session cookie saved",
         }),
     }
@@ -209,16 +233,58 @@ async fn validate_furaffinity(state: &AppState) -> serde_json::Value {
             "provider": "furaffinity",
             "name": "FurAffinity",
             "status": FsmStatus::Disconnected,
+            "is_logged_in": false,
+            "username": null,
             "message": "Not logged in (NSFW / Mature submissions blocked)",
         });
     };
     let has_ab = cookie.contains("a=") && cookie.contains("b=");
-    serde_json::json!({
-        "provider": "furaffinity",
-        "name": "FurAffinity",
-        "status": if has_ab { FsmStatus::Active } else { FsmStatus::Disconnected },
-        "message": if has_ab { "Logged in (Session cookies saved)" } else { "Missing a/b session cookies" },
-    })
+    if !has_ab {
+        return serde_json::json!({
+            "provider": "furaffinity",
+            "name": "FurAffinity",
+            "status": FsmStatus::Disconnected,
+            "is_logged_in": false,
+            "username": null,
+            "message": "Incomplete cookies (Missing 'a' or 'b' session token)",
+        });
+    }
+    match state
+        .http
+        .get("https://www.furaffinity.net/controls/settings/")
+        .header("Referer", "https://www.furaffinity.net/")
+        .header("Cookie", &cookie)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let final_url = resp.url().as_str().to_lowercase();
+            let text = resp.text().await.unwrap_or_default();
+            let logged_in = text.to_lowercase().contains("logout") || final_url.contains("controls");
+            let uname = regex::Regex::new(r#"(?i)href=['"]/user/([a-zA-Z0-9_\-\.]+)/?['"]"#)
+                .ok()
+                .and_then(|re| re.captures(&text))
+                .map(|c| c[1].to_string())
+                .unwrap_or_else(|| "Member".to_string());
+            serde_json::json!({
+                "provider": "furaffinity",
+                "name": "FurAffinity",
+                "status": FsmStatus::Active,
+                "is_logged_in": true,
+                "username": if logged_in { uname.clone() } else { "Member".to_string() },
+                "message": if logged_in { format!("Logged in as {uname} (Adult content viewable)") } else { "Logged in (Session cookies saved)".to_string() },
+            })
+        }
+        Err(_) => serde_json::json!({
+            "provider": "furaffinity",
+            "name": "FurAffinity",
+            "status": FsmStatus::Active,
+            "is_logged_in": true,
+            "username": "Member",
+            "message": "Logged in (Session cookies saved)",
+        }),
+    }
 }
 
 async fn get_providers_status(
@@ -296,10 +362,15 @@ async fn save_cookie(
             "Only 'pixiv', 'x', 'inkbunny', and 'furaffinity' are supported.".to_string(),
         ));
     }
-    if req.cookie.trim().is_empty() {
+    let clean_cookie = if p == "pixiv" {
+        crate::routes::pixiv::parse_pixiv_cookie(&req.cookie)
+    } else {
+        req.cookie.trim().to_string()
+    };
+    if clean_cookie.is_empty() {
         return Err(AppError::BadRequest("Cookie content cannot be empty.".to_string()));
     }
-    CookiesRepo::set(&state.pool, &p, req.cookie.trim(), "valid").await?;
+    CookiesRepo::set(&state.pool, &p, &clean_cookie, "valid").await?;
     invalidate_providers_cache();
     Ok(Json(serde_json::json!({
         "success": true,
