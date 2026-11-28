@@ -46,7 +46,7 @@ function Find-VictoriaLogsExe {
 function Test-VictoriaLogsHealthy {
     param([int]$Port)
     try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -UseBasicParsing -TimeoutSec 1 -ErrorAction SilentlyContinue
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -UseBasicParsing -DisableKeepAlive -TimeoutSec 1 -ErrorAction SilentlyContinue
         return ($null -ne $resp -and $resp.StatusCode -eq 200)
     } catch {
         return $false
@@ -126,9 +126,14 @@ if (-not $SkipLogger) {
 
             $loggerPid = $vlProc.Id
             $loggerOwned = $true
+            $vlHealthy = $false
             for ($i = 0; $i -lt 50; $i++) {
                 Start-Sleep -Milliseconds 100
-                if (Test-VictoriaLogsHealthy -Port $LoggerPort) { break }
+                if (Test-VictoriaLogsHealthy -Port $LoggerPort) { $vlHealthy = $true; break }
+                if ($vlProc.HasExited) { break }
+            }
+            if (-not $vlHealthy) {
+                throw "VictoriaLogs (PID $loggerPid) failed to become healthy on http://127.0.0.1:$LoggerPort/health. See $vlErrLog."
             }
         }
 
@@ -161,21 +166,33 @@ if (-not $SkipLogger) {
     }
 }
 
-$env:PROFILE = "PROD"
-$env:LOG_FORMAT = "json"
-$env:RUST_BACKTRACE = "1"
-$env:APP__SERVER__PORT = "$BackendPort"
+$prevProfile = $env:PROFILE
+$prevLogFormat = $env:LOG_FORMAT
+$prevRustBacktrace = $env:RUST_BACKTRACE
+$prevAppServerPort = $env:APP__SERVER__PORT
 
 Write-Host "Starting Tools Suite (Backend: $BackendPort, Frontend: $FrontendPort)..." -ForegroundColor Green
 
-$backProc = Start-Process `
-    -FilePath $backendExe `
-    -WorkingDirectory $backendDir `
-    -RedirectStandardInput $backInNull `
-    -RedirectStandardOutput $backendOutLog `
-    -RedirectStandardError $backendErrLog `
-    -WindowStyle Hidden `
-    -PassThru
+try {
+    $env:PROFILE = "PROD"
+    if (-not $env:LOG_FORMAT) { $env:LOG_FORMAT = "json" }
+    if (-not $env:RUST_BACKTRACE) { $env:RUST_BACKTRACE = "1" }
+    $env:APP__SERVER__PORT = "$BackendPort"
+
+    $backProc = Start-Process `
+        -FilePath $backendExe `
+        -WorkingDirectory $backendDir `
+        -RedirectStandardInput $backInNull `
+        -RedirectStandardOutput $backendOutLog `
+        -RedirectStandardError $backendErrLog `
+        -WindowStyle Hidden `
+        -PassThru
+} finally {
+    $env:PROFILE = $prevProfile
+    $env:LOG_FORMAT = $prevLogFormat
+    $env:RUST_BACKTRACE = $prevRustBacktrace
+    $env:APP__SERVER__PORT = $prevAppServerPort
+}
 
 $nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $viteBin = Join-Path $frontendDir "node_modules\vite\bin\vite.js"
@@ -232,8 +249,62 @@ if (-not $Foreground) {
 }
 
 Write-Host "Foreground mode active (Ctrl+C to stop)..." -ForegroundColor Yellow
+$tailStates = @(
+    [PSCustomObject]@{ Prefix = "Backend";  Color = "Cyan";    Path = $backendOutLog;  Offset = [long]0; Carry = "" },
+    [PSCustomObject]@{ Prefix = "Backend";  Color = "Red";     Path = $backendErrLog;  Offset = [long]0; Carry = "" },
+    [PSCustomObject]@{ Prefix = "Frontend"; Color = "Magenta"; Path = $frontendOutLog; Offset = [long]0; Carry = "" },
+    [PSCustomObject]@{ Prefix = "Frontend"; Color = "Red";     Path = $frontendErrLog; Offset = [long]0; Carry = "" }
+)
+
+function Drain-LiveConsoleLogs {
+    param([array]$States)
+    foreach ($st in $States) {
+        if (-not (Test-Path $st.Path)) { continue }
+        try {
+            $fs = [System.IO.File]::Open($st.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+            try {
+                if ($fs.Length -lt $st.Offset) { $st.Offset = 0; $st.Carry = "" }
+                if ($fs.Length -gt $st.Offset) {
+                    $fs.Seek($st.Offset, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $remaining = [int][Math]::Min(($fs.Length - $st.Offset), 262144)
+                    $buf = New-Object byte[] $remaining
+                    $read = $fs.Read($buf, 0, $remaining)
+                    $st.Offset += $read
+                    if ($read -gt 0) {
+                        $parts = ($st.Carry + $utf8NoBom.GetString($buf, 0, $read)).Split("`n")
+                        for ($i = 0; $i -lt ($parts.Length - 1); $i++) {
+                            $line = $parts[$i].TrimEnd("`r")
+                            if ($line) { Write-Host "[$($st.Prefix)] $line" -ForegroundColor $st.Color }
+                        }
+                        $st.Carry = $parts[$parts.Length - 1]
+                    }
+                }
+            } finally { $fs.Dispose() }
+        } catch {}
+    }
+}
+
+$script:shutdownRequested = $false
 try {
-    while ($true) { Start-Sleep -Seconds 1 }
+    trap [System.Management.Automation.PipelineStoppedException] {
+        $script:shutdownRequested = $true
+        Write-Host "`nCtrl+C detected. Stopping apps cleanly..." -ForegroundColor Yellow
+        continue
+    }
+    while (-not $script:shutdownRequested) {
+        Drain-LiveConsoleLogs -States $tailStates
+        if (-not (Get-Process -Id $backProc.Id -ErrorAction SilentlyContinue)) {
+            Drain-LiveConsoleLogs -States $tailStates
+            Write-Host "Backend process (PID $($backProc.Id)) terminated." -ForegroundColor Red
+            break
+        }
+        if (-not (Get-Process -Id $frontProc.Id -ErrorAction SilentlyContinue)) {
+            Drain-LiveConsoleLogs -States $tailStates
+            Write-Host "Frontend process (PID $($frontProc.Id)) terminated." -ForegroundColor Red
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
 } finally {
     & $stopScript -Quiet
 }

@@ -1,4 +1,4 @@
-import { Accessor, createSignal, onCleanup } from "solid-js";
+import { Accessor, createSignal, onCleanup, untrack } from "solid-js";
 import { EntityStatus, logTransition } from "../types/fsm";
 
 export interface EntityFsm<T> {
@@ -37,12 +37,12 @@ export function createEntityFsm<T>(entityId: string, initialData: T, initialStat
     updater?: T | ((prev: T) => T),
     errorMsg?: string | null
   ) => {
-    const old = status();
+    const old = untrack(status);
     if (next === "idle" || next === "disconnected" || next === "error") {
       clearTimers();
     }
     if (updater !== undefined) {
-      setData(() => (typeof updater === "function" ? (updater as (prev: T) => T)(data()) : updater));
+      setData(() => (typeof updater === "function" ? (updater as (prev: T) => T)(untrack(data)) : updater));
     }
     if (next === "error") {
       setError(errorMsg ?? reason);
@@ -68,7 +68,7 @@ export function createEntityFsm<T>(entityId: string, initialData: T, initialStat
     error,
     data,
     transitionTo,
-    setData: (u) => setData(() => (typeof u === "function" ? (u as (prev: T) => T)(data()) : u)),
+    setData: (u) => setData(() => (typeof u === "function" ? (u as (prev: T) => T)(untrack(data)) : u)),
     setIntervalTracked,
     clearTimers,
   };

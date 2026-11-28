@@ -1,4 +1,4 @@
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, on, Show } from "solid-js";
 import { apiPost } from "../api/client";
 import { createEntityFsm } from "../stores/fsm";
 import { toast } from "../stores/toast";
@@ -59,19 +59,25 @@ export function GenPass() {
     }
   };
 
-  createEffect(() => {
-    length();
-    allowNumbers();
-    allowLower();
-    allowUpper();
-    allowSymbols();
-    symbols();
-    excludeSimilar();
-    excludeSequential();
-    excludeRepeated();
-    startWithLetter();
-    void generate();
-  });
+  createEffect(
+    on(
+      [
+        length,
+        allowNumbers,
+        allowLower,
+        allowUpper,
+        allowSymbols,
+        symbols,
+        excludeSimilar,
+        excludeSequential,
+        excludeRepeated,
+        startWithLetter,
+      ],
+      () => {
+        void generate();
+      }
+    )
+  );
 
   const copyPwd = async () => {
     if (!password()) return;

@@ -100,6 +100,11 @@ if ($stopSentinel) {
     }
 }
 Stop-PidTree -TargetPid $shipperPid -Label "Shipper"
+foreach ($sentinelPath in @($stopSentinel, $flushDoneFile)) {
+    if ($sentinelPath -and (Test-Path $sentinelPath)) {
+        Remove-Item -Path $sentinelPath -Force -ErrorAction SilentlyContinue
+    }
+}
 
 Write-StopLog "[3/3] Finalizing VictoriaLogs..." "Cyan"
 $otherShippers = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |

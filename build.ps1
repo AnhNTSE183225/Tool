@@ -80,7 +80,10 @@ Write-Host "  [OK] Git SCM verified" -ForegroundColor Green
 
 if (-not $SkipBackend -and (Test-Path $backendDir)) {
     if (-not (Test-MsvcLinkerInstalled)) {
-        Throw-MissingDependency -DependencyName "MSVC C++ Build Tools" -Purpose "Rust native linking on Windows" -DownloadUrl "https://visualstudio.microsoft.com/visual-cpp-build-tools/" -InstallCommand "winget install Microsoft.VisualStudio.2022.BuildTools --override `"--passive --add Microsoft.VisualStudio.Workload.VCTools`""
+        $installed = Install-ViaWinget -PackageId "Microsoft.VisualStudio.2022.BuildTools" -DisplayName "Visual Studio 2022 C++ Build Tools (MSVC Linker)" -ExtraArgs '--override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"'
+        if (-not $installed -or -not (Test-MsvcLinkerInstalled)) {
+            Throw-MissingDependency -DependencyName "MSVC C++ Build Tools" -Purpose "Rust native linking on Windows" -DownloadUrl "https://visualstudio.microsoft.com/visual-cpp-build-tools/" -InstallCommand "winget install Microsoft.VisualStudio.2022.BuildTools --override `"--passive --add Microsoft.VisualStudio.Workload.VCTools`""
+        }
     }
     Write-Host "  [OK] MSVC C++ Linker verified" -ForegroundColor Green
 
@@ -131,8 +134,11 @@ if (-not $SkipFrontend) {
     Push-Location $frontendDir
     try {
         if ($Clean -or -not (Test-Path (Join-Path $frontendDir "node_modules"))) {
-            & pnpm.cmd install
-            if ($LASTEXITCODE -ne 0) { throw "pnpm install failed." }
+            & pnpm.cmd install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) {
+                & pnpm.cmd install
+                if ($LASTEXITCODE -ne 0) { throw "pnpm install failed." }
+            }
         }
         & pnpm.cmd run build
         if ($LASTEXITCODE -ne 0) { throw "Frontend build failed." }
