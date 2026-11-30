@@ -1,16 +1,16 @@
-.agent/
-.agents/
-.cursor/
-.harness/
-AGENTS.md
-RESULTS.md
-CHECKLIST.md
-.pids
-.logs/
-.env
-config/local.yaml
+# Rust Backend
 backend/target/
 backend/data/
+backend/config/local.yaml
+backend/config/*.local.yaml
+
+# Frontend
 frontend/node_modules/
 frontend/dist/
+frontend/.vite/
 
+# Environment & OS
+.env
+.env.local
+.DS_Store
+Thumbs.db

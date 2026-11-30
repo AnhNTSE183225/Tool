@@ -324,21 +324,24 @@ erDiagram
 
 ---
 
-## 10. Runtime Architecture & Lifecycle
+## 10. Centralized Runtime Architecture & Lifecycle (`C:\GIT\TECHSTACK`)
 
-| Service | Default Address | Responsibility |
-| :--- | :--- | :--- |
-| **SolidJS Frontend** | `http://localhost:5180` | Tabbed SPA (`Hub`, `Downloader`, `Artist Sorter`, `Media`, `Video Opt`, `Overlay`, `GenPass`), proxies `/api` to backend |
-| **Rust Axum Backend** | `http://127.0.0.1:8001` | REST API (`config/default.yaml`), SQLite WAL pool, FFmpeg / `yt-dlp` orchestration, CDP auth, local file proxy |
-| **VictoriaLogs** | `http://127.0.0.1:9428` | Optional detached log aggregator UI (`start.ps1` with `-SkipLogger` to disable) |
+Ports, process lifecycles, and VictoriaLogs observability are managed centrally via `C:\GIT\TECHSTACK\projects.json` (project key: `tool`, alias: `tools`):
+
+| Service | Responsibility |
+| :--- | :--- |
+| **SolidJS Frontend** | Tabbed SPA (`Hub`, `Downloader`, `Artist Sorter`, `Media`, `Video Opt`, `Overlay`, `GenPass`), proxies `/api` to backend (`VITE_API_TARGET`) |
+| **Rust Axum Backend** | REST API (`config/default.yaml`), SQLite WAL pool, FFmpeg / `yt-dlp` orchestration, CDP auth, local file proxy |
+| **VictoriaLogs** | Centralized local log aggregator (`http://127.0.0.1:9428/select/vmui/`) |
 
 ```powershell
 # Build frontend production bundle (dist/) and release backend binary
-.\build.ps1
+build tool
 
 # Launch detached backend, frontend, and VictoriaLogs
-.\start.ps1
+start tool
 
-# Stop all managed services cleanly
-.\stop.ps1
+# Stop all services or a single service cleanly by PID
+stop tool
+stop tool frontend
 ```
